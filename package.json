@@ -1,0 +1,1 @@
+{"description":"x402 pay-per-call seller: Base USDC receipt verification, page summarization, address flow reports","engines":{"node":">=22"},"name":"x402-seller","private":true,"scripts":{"start":"node server.mjs","test":"node --test test/test.mjs"},"type":"module","version":"1.0.0"}

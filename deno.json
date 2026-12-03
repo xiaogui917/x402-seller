@@ -1,0 +1,12 @@
+{
+    "deploy": {
+        "runtime": {
+            "entrypoint": "deno.mjs",
+            "type": "dynamic"
+        }
+    },
+    "tasks": {
+        "check": "deno check deno.mjs",
+        "start": "deno run --allow-net --allow-env deno.mjs"
+    }
+}
