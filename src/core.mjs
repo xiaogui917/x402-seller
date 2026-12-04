@@ -869,13 +869,13 @@ const ROUTES = [
   {
     path: "/v1/usdc-receipt",
     operationId: "verify_usdc_receipt",
-    priceAtomic: "100000",
-    priceUsd: "0.1",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
     description:
       "Verify a Base USDC transfer by transaction hash. Returns receipt status, confirmations, " +
       "every USDC Transfer in the transaction, and an optional match verdict against an expected " +
       "recipient/amount/minimum confirmations. Use it to confirm a payment actually landed before " +
-      "releasing goods. Costs $0.10 USDC per call; invalid input is not charged.",
+      "releasing goods. Costs $0.01 USDC per call; invalid input is not charged.",
     params: [
       { name: "tx", required: true, description: "Base transaction hash (0x + 64 hex)", example: "0x0000000000000000000000000000000000000000000000000000000000000000" },
       { name: "to", required: false, description: "Expected USDC recipient address to match against", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
@@ -895,12 +895,12 @@ const ROUTES = [
   {
     path: "/v1/summarize",
     operationId: "summarize_url",
-    priceAtomic: "100000",
-    priceUsd: "0.1",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
     description:
       "Fetch a public web page and return a structured extractive summary: title, description, " +
       "headings, top key sentences, keywords, word count and reading time, with the source URL and " +
-      "a content hash. Deterministic, no LLM. HTML/text/Markdown/JSON only. Costs $0.10 USDC per " +
+      "a content hash. Deterministic, no LLM. HTML/text/Markdown/JSON only. Costs $0.01 USDC per " +
       "call; unreachable or unsupported pages are not charged.",
     params: [
       { name: "url", required: true, description: "Public http(s) URL to summarize", example: "https://example.com" },
@@ -920,12 +920,12 @@ const ROUTES = [
   {
     path: "/v1/usdc-flow",
     operationId: "usdc_flow_report",
-    priceAtomic: "100000",
-    priceUsd: "0.1",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
     description:
       "Report USDC inflows and outflows for a Base address over the last 1-30 days: totals in/out, " +
       "net flow, top counterparties, and the most recent transfers with timestamps and explorer " +
-      "links. Built from on-chain Transfer logs. Costs $0.10 USDC per call; scan failures are not charged.",
+      "links. Built from on-chain Transfer logs. Costs $0.01 USDC per call; scan failures are not charged.",
     params: [
       { name: "address", required: true, description: "Base EVM address to report on", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
       { name: "days", required: false, description: "Window in days, 1-30 (default 30)", example: "30" },

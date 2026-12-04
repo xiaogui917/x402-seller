@@ -11,9 +11,9 @@ HTTP 402 + 机器可读价格，签名后重试即得结果。**本服务不持�
 
 | 端点 | 价格 | 参数 | 返回 |
 |---|---|---|---|
-| `GET /v1/usdc-receipt` | $0.10 | `tx` 必填；`to`、`amount`、`minConfirmations` 可选 | 交易状态、确认数、全部 USDC Transfer、期望匹配判定（verdict） |
-| `GET /v1/summarize` | $0.10 | `url` 必填 | 网页抽取式摘要：标题、要点句、关键词、词数、阅读时长、内容哈希（不调 LLM） |
-| `GET /v1/usdc-flow` | $0.10 | `address` 必填；`days` 1–30 默认 30；`limit` 1–200 默认 100 | 地址近 N 天 USDC 流入/流出汇总、净流向、Top 对手方、最近转账清单 |
+| `GET /v1/usdc-receipt` | $0.01 | `tx` 必填；`to`、`amount`、`minConfirmations` 可选 | 交易状态、确认数、全部 USDC Transfer、期望匹配判定（verdict） |
+| `GET /v1/summarize` | $0.01 | `url` 必填 | 网页抽取式摘要：标题、要点句、关键词、词数、阅读时长、内容哈希（不调 LLM） |
+| `GET /v1/usdc-flow` | $0.01 | `address` 必填；`days` 1–30 默认 30；`limit` 1–200 默认 100 | 地址近 N 天 USDC 流入/流出汇总、净流向、Top 对手方、最近转账清单 |
 
 免费端点：`GET /`（服务信息）、`GET /health`、`GET /openapi.json`（含 x-payment-info）、
 `GET /.well-known/x402`、`GET /llms.txt`。
@@ -39,7 +39,7 @@ curl -i http://localhost:4021/health
 
 curl -s -D - -o /dev/null "http://localhost:4021/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" \
   | grep -i '^payment-required' | cut -d' ' -f2 | tr -d '\r' | base64 -d | python3 -m json.tool
-# 402，解码后 accepts[0] = {scheme:"exact", network:"eip155:8453", amount:"100000",
+# 402，解码后 accepts[0] = {scheme:"exact", network:"eip155:8453", amount:"10000",
 #   asset:"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo:"0xfb6375...", extra:{name:"USD Coin",version:"2"}}
 # 另含 extensions.bazaar 发现元数据（输入 schema + 示例输出），目录与 agent 靠它构造调用。
 
@@ -104,7 +104,7 @@ Cloady 免费工作区额度已被 xray app 占满（0.5 vCPU / 1 GB 合计上�
 
 1. **402index**（免费，API 注册，URL 会被探活、人工审核；10 次/小时/IP）：
    `POST https://402index.io/api/v1/register`，body：
-   `{"url":"https://<域名>/v1/usdc-receipt","name":"Base USDC Receipt Verification","protocol":"x402","http_method":"GET","description":"...","price_usd":0.10}`，三个端点各一条。
+   `{"url":"https://<域名>/v1/usdc-receipt","name":"Base USDC Receipt Verification","protocol":"x402","http_method":"GET","description":"...","price_usd":0.01}`，三个端点各一条。
    注：即时通过需域名所有权验证，平台子域名（deno.net/workers.dev）做不了，会停在 pending review，等审核即可。
 2. **Agent402**（免费，注册即探活、立即收录）：`POST https://agent402.tools/api/index/register`
    提交 origin（或到 https://agent402.tools/sell 粘贴 origin）。注册后用
@@ -114,7 +114,7 @@ Cloady 免费工作区额度已被 xray app 占满（0.5 vCPU / 1 GB 合计上�
    或走 https://payapi.market/list 表单。审核通过后 PayAPI 会自掏腰包付一笔 ≤$0.10 的
    验证调用（canary）：这笔真实 settle 经 PayAI 完成，会同时触发 PayAI 目录自动收录
    （PayAI/CDP Bazaar 都没有提交入口，settle 即上架；我们走 PayAI，所以进 PayAI 目录，
-   不进 CDP 目录）。我们三个端点价格均为 $0.10，恰在 canary 上限内（≤$0.10）。
+   不进 CDP 目录）。我们三个端点价格均为 $0.01，在 canary 上限内（≤$0.10）。
 4. **x402scan**（免费，网页表单）：https://www.x402scan.com/resources/register 填 origin，
    它读 /openapi.json 枚举资源；注册后核对 server 页价格与 OpenAPI 一致。
 5. 上架后核对：PayAPI 目录搜索能搜到、Agent402 index health=1、402index 状态、
@@ -127,7 +127,7 @@ Cloady 免费工作区额度已被 xray app 占满（0.5 vCPU / 1 GB 合计上�
 - PayAI 免注册免 key，每收款钱包 1000 免费 credits。2026-12-03 实测费率：
   Base exact（eip3009）每笔 settle = 1.50 credits = $0.0015（credit 价 $0.001）。
   1000 credits 约够 666 笔 settle。
-- 毛利：售价 $0.10/笔（2026-12-05 大哥定涨价，此前 $0.002/$0.003），每笔毛利约 $0.0985
+- 毛利：售价 $0.01/笔（2026-12-05 大哥定版，此前 $0.002/$0.003），每笔毛利约 $0.0085
   （credits 耗尽后按 $0.0015/笔买 credits 计）。credits 耗尽后需买 credits 续命（PayAI 支持
   agent 程序化购买 credits 与 key，无需人工注册）；届时先报大哥再买（花钱须点头）。
 - RPC：资金流扫描依赖能查宽跨度 eth_getLogs 的 RPC，默认 PublicNode（已实测支持

@@ -53,14 +53,14 @@ test("llms.txt mentions prices", async () => {
   const res = await call("/llms.txt");
   assert.equal(res.status, 200);
   const text = await res.text();
-  assert.ok(text.includes("$0.1"));
+  assert.ok(text.includes("$0.01"));
   assert.ok(text.includes("PAYMENT-SIGNATURE"));
 });
 
 const EXPECTED = [
-  ["/v1/usdc-receipt?tx=0x" + "0".repeat(64), "100000", ["tx"]],
-  ["/v1/summarize?url=https://example.com", "100000", ["url"]],
-  ["/v1/usdc-flow?address=" + ENV.PAY_TO, "100000", ["address"]],
+  ["/v1/usdc-receipt?tx=0x" + "0".repeat(64), "10000", ["tx"]],
+  ["/v1/summarize?url=https://example.com", "10000", ["url"]],
+  ["/v1/usdc-flow?address=" + ENV.PAY_TO, "10000", ["address"]],
 ];
 
 for (const [path, amount, required] of EXPECTED) {
