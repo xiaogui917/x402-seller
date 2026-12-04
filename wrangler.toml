@@ -7,4 +7,4 @@ PAY_TO = "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b"
 FACILITATOR_URL = "https://facilitator.payai.network"
 # After the first deploy, set PUBLIC_BASE_URL to the workers.dev URL (or custom domain)
 # and redeploy, so 402 resource URLs and OpenAPI servers point at the public origin.
-# PUBLIC_BASE_URL = "https://x402-seller.<your-subdomain>.workers.dev"
+PUBLIC_BASE_URL = "https://x402-seller.a005680xyz.workers.dev"
