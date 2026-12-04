@@ -26,6 +26,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`x402-seller listening on http://0.0.0.0:${port}`);
-  console.log("paid routes: GET /v1/usdc-receipt ($0.002)  GET /v1/summarize ($0.003)  GET /v1/usdc-flow ($0.003)");
+  console.log("paid routes: GET /v1/usdc-receipt ($0.10)  GET /v1/summarize ($0.10)  GET /v1/usdc-flow ($0.10)");
   console.log("free routes: GET /  GET /health  GET /openapi.json  GET /.well-known/x402  GET /llms.txt");
 });
