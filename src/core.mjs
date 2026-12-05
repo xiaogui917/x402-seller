@@ -1356,7 +1356,7 @@ export async function handleRequest(request, env = {}) {
   }
 
   const route = ROUTES.find((r) => r.path === path);
-  const isFreePath = ["/", "/health", "/openapi.json", "/.well-known/x402", "/.well-known/x402.json", "/llms.txt"].includes(path);
+  const isFreePath = ["/", "/health", "/openapi.json", "/.well-known/x402", "/.well-known/x402.json", "/.well-known/x402-service.json", "/llms.txt"].includes(path);
 
   if (!route && !isFreePath) {
     return jsonResponse({ error: "not_found", charged: false, hint: "See /openapi.json for available routes." }, 404);
@@ -1377,6 +1377,9 @@ export async function handleRequest(request, env = {}) {
   if (path === "/openapi.json") return finish(jsonResponse(openApiDoc(cfg, baseUrl)));
   if (path === "/.well-known/x402" || path === "/.well-known/x402.json") {
     return finish(jsonResponse({ version: 1, resources: ROUTES.map((r) => baseUrl + r.path) }));
+  }
+  if (path === "/.well-known/x402-service.json") {
+    return finish(jsonResponse(serviceInfo(cfg, baseUrl)));
   }
   if (path === "/llms.txt") {
     return finish(new Response(llmsTxt(cfg, baseUrl), {
