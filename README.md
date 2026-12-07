@@ -11,7 +11,7 @@
 买家无需账号、无需 API key：未付费请求先拿到 HTTP 402 + 机器可读价格（双通道端点
 同时带 x402 的 `PAYMENT-REQUIRED` 与 L402 的 `WWW-Authenticate`），付款后重试即得结果。
 
-收款地址：Base USDC `0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b`；闪电 `pencil@coinos.io`
+收款地址：Base USDC `0x93Be7f04DE2FD79379F910f598D13e16E5d8e867`；闪电 `pencil@coinos.io`
 
 ## 端点与定价
 
@@ -87,7 +87,7 @@ curl -i http://localhost:4021/health
 curl -s -D - -o /dev/null "http://localhost:4021/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" \
   | grep -i '^payment-required' | cut -d' ' -f2 | tr -d '\r' | base64 -d | python3 -m json.tool
 # 402，解码后 accepts[0] = {scheme:"exact", network:"eip155:8453", amount:"10000",
-#   asset:"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo:"0xfb6375...", extra:{name:"USD Coin",version:"2"}}
+#   asset:"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo:"0x93Be7f...", extra:{name:"USD Coin",version:"2"}}
 # 另含 extensions.bazaar 发现元数据（输入 schema + 示例输出），目录与 agent 靠它构造调用。
 
 # 带伪造签名重试 -> facilitator /verify 拒绝，仍回 402，error=invalid_exact_evm_signature
@@ -211,7 +211,7 @@ Cloady 免费工作区额度已被 xray app 占满（0.5 vCPU / 1 GB 合计上�
 
 ## 巡查成交
 
-- 查收款地址 USDC 转入即成交证据：用本服务的 `/v1/usdc-flow?address=0xfb6375...&days=7`
+- 查收款地址 USDC 转入即成交证据：用本服务的 `/v1/usdc-flow?address=0x93Be7f...&days=7`
   或 Basescan 看地址页；到账按 USDC 计入实收。
 - L402 成交证据：Coinos 账户 sats 余额增加（`GET https://coinos.io/api/me` 带 token，
   或登录 coinos.io 看 pencil 账户）；到账按到账时 BTC 市价折 USDC 等值计入实收。

@@ -18,7 +18,7 @@ const SERVICE = {
     "Failed calls (4xx/5xx from this service) are not charged.",
 };
 
-const DEFAULT_PAY_TO = "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b";
+const DEFAULT_PAY_TO = "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867";
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const MAX_TIMEOUT_SECONDS = 300;
 const FACILITATOR_TIMEOUT_MS = 20000;
@@ -1414,7 +1414,7 @@ const ROUTES = [
       "releasing goods. Costs $0.01 USDC per call; invalid input is not charged.",
     params: [
       { name: "tx", required: true, description: "Base transaction hash (0x + 64 hex)", example: "0x0000000000000000000000000000000000000000000000000000000000000000" },
-      { name: "to", required: false, description: "Expected USDC recipient address to match against", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "to", required: false, description: "Expected USDC recipient address to match against", example: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867" },
       { name: "amount", required: false, description: "Expected minimum USDC amount as a decimal, e.g. 1.23", example: "0.002" },
       { name: "minConfirmations", required: false, description: "Minimum block confirmations required", example: "1" },
     ],
@@ -1463,13 +1463,13 @@ const ROUTES = [
       "net flow, top counterparties, and the most recent transfers with timestamps and explorer " +
       "links. Built from on-chain Transfer logs. Costs $0.01 USDC per call; scan failures are not charged.",
     params: [
-      { name: "address", required: true, description: "Base EVM address to report on", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "address", required: true, description: "Base EVM address to report on", example: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867" },
       { name: "days", required: false, description: "Window in days, 1-30 (default 30)", example: "30" },
       { name: "limit", required: false, description: "Max transfers returned, 1-200 (default 100)", example: "100" },
     ],
     handler: usdcFlow,
     outputExample: {
-      address: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b", windowDays: 30,
+      address: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867", windowDays: 30,
       fromBlock: 64300000, toBlock: 65596817, coverage: "full", transferCount: 2,
       totalInUsdc: "0.005", totalOutUsdc: "0", netUsdc: "0.005", uniqueCounterparties: 2,
       topCounterparties: [{ address: "0x111...", totalInUsdc: "0.003", totalOutUsdc: "0", transferCount: 1 }],
@@ -1493,7 +1493,7 @@ const ROUTES = [
       "(Lightning); invalid input is not charged.",
     params: [
       { name: "tx", required: true, description: "Base transaction hash (0x + 64 hex)", example: "0x0000000000000000000000000000000000000000000000000000000000000000" },
-      { name: "to", required: false, description: "Expected USDC recipient address", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "to", required: false, description: "Expected USDC recipient address", example: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867" },
       { name: "amount", required: false, description: "Expected USDC amount as a decimal, e.g. 1.23", example: "0.01" },
       { name: "minConfirmations", required: false, description: "Confirmations required for readyToRelease (default 1)", example: "1" },
     ],
@@ -1501,7 +1501,7 @@ const ROUTES = [
     outputExample: {
       verdict: "paid", readyToRelease: true, txHash: "0xabc...", txStatus: "success",
       blockNumber: 65596817, confirmations: 12, confirmed: true,
-      expectations: { to: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b", amountUsdc: "0.01", minConfirmations: 1 },
+      expectations: { to: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867", amountUsdc: "0.01", minConfirmations: 1 },
       payer: "0x111...", receivedUsdc: "0.01", deltaUsdc: "0", matchedTransfers: 1,
       source: { chain: "base", chainId: 8453 }, checkedAt: "2026-12-08T03:40:00.000Z",
     },
@@ -1545,12 +1545,12 @@ const ROUTES = [
       "before paying or shipping. Costs $0.01 USDC per call via x402, or the sats equivalent via L402 " +
       "(Lightning); invalid input is not charged.",
     params: [
-      { name: "address", required: true, description: "Base EVM address to profile", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "address", required: true, description: "Base EVM address to profile", example: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867" },
       { name: "limit", required: false, description: "Max recent transfers returned, 1-50 (default 10)", example: "10" },
     ],
     handler: walletProfile,
     outputExample: {
-      address: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b", isContract: false,
+      address: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867", isContract: false,
       ethBalance: "0.0123", usdcBalance: "1.5", txCount: 42, atBlock: 65596817,
       recentUsdcTransfers: [{ txHash: "0xabc...", timeIso: "2026-12-08T03:00:00.000Z", direction: "in", counterparty: "0x111...", amountUsdc: "0.01" }],
       transferSource: "blockscout", checkedAt: "2026-12-08T03:40:00.000Z",

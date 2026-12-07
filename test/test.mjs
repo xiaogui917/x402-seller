@@ -8,7 +8,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { handleRequest, _internals } from "../src/core.mjs";
 
 const ENV = {
-  PAY_TO: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b",
+  PAY_TO: "0x93Be7f04DE2FD79379F910f598D13e16E5d8e867",
   FACILITATOR_URL: "https://facilitator.payai.network",
   PUBLIC_BASE_URL: "http://localhost:4021",
   X402_NETWORK: "eip155:8453",
