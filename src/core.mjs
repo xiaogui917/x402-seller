@@ -1,15 +1,20 @@
-// x402-seller core: x402 v2 (with v1 compatibility) pay-per-call seller for Base USDC.
+// x402-seller core: pay-per-call seller with two payment channels.
+// 1) x402 v2 (with v1 compatibility) for Base USDC via a facilitator (PayAI by default);
+//    the server never holds a private key, funds land directly at PAY_TO.
+// 2) L402 (Lightning Labs bLIP-0026) for Bitcoin Lightning via the Coinos custodial API:
+//    402 challenge carries a macaroon + BOLT11 invoice, the buyer pays and retries with
+//    Authorization: L402 <macaroon>:<preimage>. Enabled only when Coinos credentials and
+//    L402_MACAROON_KEY are configured; otherwise the service is x402-only.
 // Zero dependencies. Runs on Node 22 and Cloudflare Workers (Web-standard fetch/Request/Response).
-// The server never holds a private key: a facilitator (PayAI by default) verifies and settles
-// the buyer's EIP-3009 USDC authorization; funds land directly at PAY_TO.
 
 const SERVICE = {
   name: "x402-seller",
-  version: "1.1.0",
+  version: "1.2.0",
   description:
-    "Pay-per-call Base USDC data services for AI agents: transaction receipt verification, " +
+    "Pay-per-call data services for AI agents: transaction receipt verification, " +
     "payment verdicts, token safety checks, wallet profiles, web page summarization, and address " +
-    "USDC flow reports. Paid per call in USDC on Base via x402; no account, no API key. " +
+    "USDC flow reports. Paid per call in USDC on Base via x402, or in sats over Bitcoin Lightning " +
+    "via L402 on the data-verification endpoints; no account, no API key. " +
     "Failed calls (4xx/5xx from this service) are not charged.",
 };
 
@@ -79,7 +84,44 @@ function resolveConfig(env = {}) {
     ? env.BASE_LOG_RPC_URLS.split(",").map((s) => s.trim()).filter(Boolean)
     : net.defaultLogRpcs;
   const publicBaseUrl = env.PUBLIC_BASE_URL ? env.PUBLIC_BASE_URL.replace(/\/+$/, "") : null;
-  return { ...net, payTo, facilitator, rpcs, logRpcs, publicBaseUrl };
+  // L402 (Lightning) channel: enabled only with a macaroon root key AND Coinos auth
+  // (a read-only COINOS_TOKEN is preferred; username/password login is the fallback).
+  const l402KeyHex = String(env.L402_MACAROON_KEY || "").trim();
+  const coinosToken = String(env.COINOS_TOKEN || "").trim();
+  const coinosPassword = String(env.COINOS_PASSWORD || "");
+  // Invoice minting prefers the authenticated Coinos API (expiry control, ownership
+  // proof). Without credentials it falls back to LNURL-pay minting against our own
+  // lightning address + public invoice fetch (both verified live 2026-12-08).
+  const lnurlFallback = env.L402_LNURL_FALLBACK !== "0";
+  const l402Enabled =
+    /^[0-9a-fA-F]{64,}$/.test(l402KeyHex) &&
+    l402KeyHex.length % 2 === 0 &&
+    Boolean(coinosToken || coinosPassword || lnurlFallback);
+  const posInt = (v) => {
+    const n = Number.parseInt(v, 10);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  };
+  const l402 = {
+    enabled: l402Enabled,
+    apiUrl: String(env.COINOS_API_URL || "https://coinos.io/api").replace(/\/+$/, ""),
+    token: coinosToken || null,
+    username: String(env.COINOS_USERNAME || "pencil").trim() || "pencil",
+    password: coinosPassword || null,
+    macaroonKeyHex: l402Enabled ? l402KeyHex.toLowerCase() : null,
+    priceSatsOverride: posInt(env.L402_PRICE_SATS),
+    // Fallback when the BTC price feed is unreachable: 21 sats ~= $0.01 at BTC $47,638 (2026-12-07).
+    fallbackSats: posInt(env.L402_FALLBACK_SATS) || 21,
+    btcPriceUrl:
+      env.L402_BTC_PRICE_URL || "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+    lightningAddress: String(env.L402_LIGHTNING_ADDRESS || "pencil@coinos.io").trim(),
+    invoiceExpirySec: 3600,
+    minSats: 10,
+    lnurlFallback,
+    // Optional preset LNURL-pay callback (skips well-known resolution); mainly for tests.
+    lnurlCallback: String(env.L402_LNURL_CALLBACK || "").trim() || null,
+    hasApiAuth: Boolean(coinosToken || coinosPassword),
+  };
+  return { ...net, payTo, facilitator, rpcs, logRpcs, publicBaseUrl, l402, l402Kv: env.L402_KV || null };
 }
 
 function baseUrlFor(request, cfg) {
@@ -1438,6 +1480,7 @@ const ROUTES = [
   {
     path: "/v1/payment-verify",
     operationId: "verify_payment_verdict",
+    l402: true,
     priceAtomic: "10000",
     priceUsd: "0.01",
     description:
@@ -1446,7 +1489,8 @@ const ROUTES = [
       "(paid / overpaid / underpaid / wrong_recipient / pending / reverted / not_found), the payer, " +
       "the amount received, the delta versus expected, and readyToRelease (true only when the payment " +
       "satisfies expectations and is confirmed). Built for agents that must decide whether to release " +
-      "goods or services. Costs $0.01 USDC per call; invalid input is not charged.",
+      "goods or services. Costs $0.01 USDC per call via x402, or the sats equivalent via L402 " +
+      "(Lightning); invalid input is not charged.",
     params: [
       { name: "tx", required: true, description: "Base transaction hash (0x + 64 hex)", example: "0x0000000000000000000000000000000000000000000000000000000000000000" },
       { name: "to", required: false, description: "Expected USDC recipient address", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
@@ -1465,6 +1509,7 @@ const ROUTES = [
   {
     path: "/v1/token-safety",
     operationId: "token_safety_check",
+    l402: true,
     priceAtomic: "10000",
     priceUsd: "0.01",
     description:
@@ -1472,7 +1517,7 @@ const ROUTES = [
       "and pair data (DexScreener), honeypot/tax/ownership signals and holder concentration (GoPlus), " +
       "and source-verification status (Blockscout), combined into a transparent rule-based risk score " +
       "(0-100) with explicit flags. Missing upstream fields are null, never invented. Costs $0.01 USDC " +
-      "per call; invalid input is not charged.",
+      "per call via x402, or the sats equivalent via L402 (Lightning); invalid input is not charged.",
     params: [
       { name: "address", required: true, description: "Base token contract address", example: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
     ],
@@ -1490,13 +1535,15 @@ const ROUTES = [
   {
     path: "/v1/wallet-profile",
     operationId: "wallet_profile",
+    l402: true,
     priceAtomic: "10000",
     priceUsd: "0.01",
     description:
       "Profile a Base address in one call: ETH and USDC balances, transaction count, contract-or-EOA " +
       "flag, and the most recent USDC transfers (direction, counterparty, amount, timestamp, explorer " +
       "link) from Blockscout with an on-chain log-scan fallback. Use it to sanity-check a counterparty " +
-      "before paying or shipping. Costs $0.01 USDC per call; invalid input is not charged.",
+      "before paying or shipping. Costs $0.01 USDC per call via x402, or the sats equivalent via L402 " +
+      "(Lightning); invalid input is not charged.",
     params: [
       { name: "address", required: true, description: "Base EVM address to profile", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
       { name: "limit", required: false, description: "Max recent transfers returned, 1-50 (default 10)", example: "10" },
@@ -1585,9 +1632,9 @@ function buildRequirementsV1(cfg, route, resourceUrl) {
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
-  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE",
+  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, WWW-Authenticate",
   "access-control-allow-methods": "GET, OPTIONS",
-  "access-control-allow-headers": "PAYMENT-SIGNATURE, X-PAYMENT, Content-Type",
+  "access-control-allow-headers": "PAYMENT-SIGNATURE, X-PAYMENT, Authorization, Content-Type",
 };
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
@@ -1697,15 +1744,594 @@ async function facilitatorPost(cfg, path, body) {
 }
 
 // ---------------------------------------------------------------------------
+// L402 channel (Bitcoin Lightning via Coinos)
+//
+// Protocol (Lightning Labs bLIP-0026): an unpaid request to an L402-enabled route
+// gets HTTP 402 with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`
+// alongside the x402 terms. The buyer pays the invoice and retries with
+// `Authorization: L402 <macaroon>:<preimage>`. The macaroon identifier commits to the
+// invoice payment hash (66 bytes: u16 version 0 + 32B payment hash + 32B token id);
+// verification is sha256(preimage) == paymentHash plus macaroon signature/caveats.
+// We additionally double-confirm settlement with the Coinos API and enforce
+// single-use credentials (one payment = one call) via a replay store (KV when bound,
+// in-memory otherwise). A credential whose handler run fails stays usable until its
+// expiry so the buyer can fix the request and retry without paying twice.
+// ---------------------------------------------------------------------------
+
+const L402_TIMEOUT_MS = 15000;
+const L402_PRICE_CACHE_MS = 5 * 60 * 1000;
+
+function hexToBytes(hex) {
+  const clean = String(hex).replace(/^0x/i, "");
+  if (clean.length % 2 !== 0 || /[^0-9a-fA-F]/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function b64EncodeBytes(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function b64DecodeBytes(str) {
+  const clean = String(str).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = clean + "=".repeat((4 - (clean.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function concatBytes(...parts) {
+  const total = parts.reduce((a, p) => a + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function sha256Bytes(data) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+}
+
+async function hmacSha256(keyBytes, dataBytes) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, dataBytes));
+}
+
+// Macaroon v1 packet serialization: 4-hex-char packet length (incl. the 4 chars),
+// then "key value\n". Signature chain: HMAC(rootKey, identifier), then
+// HMAC(prevSig, caveat) per first-party caveat.
+function macaroonPacket(key, valueBytes) {
+  const head = new TextEncoder().encode(key + " ");
+  const len = 4 + head.length + valueBytes.length + 1;
+  const lenHex = len.toString(16).padStart(4, "0");
+  return concatBytes(new TextEncoder().encode(lenHex), head, valueBytes, new Uint8Array([10]));
+}
+
+async function mintMacaroon(cfg, { paymentHashHex, caveats, location }) {
+  const paymentHash = hexToBytes(paymentHashHex);
+  if (!paymentHash || paymentHash.length !== 32) throw new Error("invalid payment hash for macaroon");
+  const tokenId = crypto.getRandomValues(new Uint8Array(32));
+  const identifier = concatBytes(new Uint8Array([0, 0]), paymentHash, tokenId);
+  const rootKey = hexToBytes(cfg.l402.macaroonKeyHex);
+  let sig = await hmacSha256(rootKey, identifier);
+  for (const caveat of caveats) sig = await hmacSha256(sig, new TextEncoder().encode(caveat));
+  const parts = [macaroonPacket("location", new TextEncoder().encode(location || "x402-seller"))];
+  parts.push(macaroonPacket("identifier", identifier));
+  for (const caveat of caveats) parts.push(macaroonPacket("cid", new TextEncoder().encode(caveat)));
+  parts.push(macaroonPacket("signature", sig));
+  return b64EncodeBytes(concatBytes(...parts));
+}
+
+function parseMacaroon(b64) {
+  let bytes;
+  try {
+    bytes = b64DecodeBytes(b64);
+  } catch {
+    return null;
+  }
+  const packets = [];
+  let off = 0;
+  while (off < bytes.length) {
+    if (off + 4 > bytes.length) return null;
+    const lenHex = new TextDecoder().decode(bytes.slice(off, off + 4));
+    if (!/^[0-9a-fA-F]{4}$/.test(lenHex)) return null;
+    const len = Number.parseInt(lenHex, 16);
+    if (len < 6 || off + len > bytes.length) return null;
+    const packet = bytes.slice(off + 4, off + len);
+    if (packet[packet.length - 1] !== 10) return null;
+    const body = packet.slice(0, -1);
+    const space = body.indexOf(32);
+    if (space <= 0) return null;
+    packets.push({
+      key: new TextDecoder().decode(body.slice(0, space)),
+      value: body.slice(space + 1),
+    });
+    off += len;
+  }
+  const identifier = (packets.find((p) => p.key === "identifier") || {}).value;
+  const signature = (packets.find((p) => p.key === "signature") || {}).value;
+  const caveats = packets.filter((p) => p.key === "cid").map((p) => new TextDecoder().decode(p.value));
+  if (!identifier || identifier.length !== 66 || !signature || signature.length !== 32) return null;
+  const version = (identifier[0] << 8) | identifier[1];
+  if (version !== 0) return null;
+  return { identifier, signature, caveats, paymentHashHex: bytesToHex(identifier.slice(2, 34)) };
+}
+
+async function verifyMacaroon(cfg, b64) {
+  const parsed = parseMacaroon(b64);
+  if (!parsed) return { ok: false, error: "malformed macaroon" };
+  const rootKey = hexToBytes(cfg.l402.macaroonKeyHex);
+  let sig = await hmacSha256(rootKey, parsed.identifier);
+  for (const caveat of parsed.caveats) sig = await hmacSha256(sig, new TextEncoder().encode(caveat));
+  if (!timingSafeEqualBytes(sig, parsed.signature)) return { ok: false, error: "macaroon signature invalid" };
+  const caveats = {};
+  for (const c of parsed.caveats) {
+    const eq = c.indexOf("=");
+    if (eq > 0) caveats[c.slice(0, eq)] = c.slice(eq + 1);
+  }
+  return { ok: true, paymentHashHex: parsed.paymentHashHex, caveats };
+}
+
+function parseL402Credential(authHeader) {
+  const m = String(authHeader || "").match(/^(?:L402|LSAT)\s+(\S+)$/i);
+  if (!m) return null;
+  const token = m[1];
+  const idx = token.indexOf(":");
+  if (idx <= 0 || idx === token.length - 1) return null;
+  return { macaroon: token.slice(0, idx), preimage: token.slice(idx + 1) };
+}
+
+function parsePreimage(str) {
+  const s = String(str || "").trim();
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return hexToBytes(s);
+  try {
+    const bytes = b64DecodeBytes(s);
+    return bytes.length === 32 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+// --- Coinos API client (https://coinos.io/api; docs: coinos.io/docs) ---
+
+const coinosTokenCache = new Map();
+
+async function coinosToken(cfg, forceRefresh = false) {
+  if (cfg.l402.token) return cfg.l402.token;
+  const cacheKey = `${cfg.l402.apiUrl}|${cfg.l402.username}`;
+  const cached = coinosTokenCache.get(cacheKey);
+  if (cached && !forceRefresh) return cached;
+  const res = await fetchWithTimeout(
+    cfg.l402.apiUrl + "/login",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: cfg.l402.username, password: cfg.l402.password }),
+    },
+    L402_TIMEOUT_MS
+  );
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json || !json.token) throw new Error(`coinos login failed (HTTP ${res.status})`);
+  coinosTokenCache.set(cacheKey, json.token);
+  return json.token;
+}
+
+async function coinosFetch(cfg, path, options = {}) {
+  const attempt = async (token) =>
+    fetchWithTimeout(
+      cfg.l402.apiUrl + path,
+      {
+        ...options,
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(options.headers || {}),
+        },
+      },
+      L402_TIMEOUT_MS
+    );
+  // Invoice fetch is public on Coinos; without API auth we call it unauthenticated.
+  let res = await attempt(cfg.l402.hasApiAuth ? await coinosToken(cfg) : null);
+  if (res.status === 401 && cfg.l402.hasApiAuth && !cfg.l402.token) res = await attempt(await coinosToken(cfg, true));
+  const json = await res.json().catch(() => null);
+  return { res, json };
+}
+
+async function coinosCreateInvoice(cfg, { amountSats, memo }) {
+  const { res, json } = await coinosFetch(cfg, "/invoice", {
+    method: "POST",
+    body: JSON.stringify({
+      invoice: { type: "lightning", amount: amountSats, memo, expiry: cfg.l402.invoiceExpirySec },
+    }),
+  });
+  const bolt11 = json && (json.text || json.hash);
+  const paymentHash = json && json.paymentHash;
+  if (!res.ok || !bolt11 || !/^[0-9a-fA-F]{64}$/.test(String(paymentHash || ""))) {
+    throw new Error(`coinos invoice creation failed (HTTP ${res.status})`);
+  }
+  return {
+    invoiceId: json.id || null,
+    bolt11: String(bolt11),
+    paymentHashHex: String(paymentHash).toLowerCase(),
+    amountSats: Number(json.amount) || amountSats,
+  };
+}
+
+async function coinosGetInvoice(cfg, paymentHashHex, invoiceId) {
+  // Fetch by invoice id first: verified live 2026-12-08 that Coinos serves
+  // GET /invoice/<id> and /invoice/<bolt11> publicly, while a bare payment-hash
+  // lookup is unreliable. Payment-hash lookup stays as a secondary attempt.
+  const keys = [invoiceId, paymentHashHex].filter(Boolean);
+  let lastStatus = 0;
+  for (const key of keys) {
+    const { res, json } = await coinosFetch(cfg, `/invoice/${encodeURIComponent(key)}`);
+    lastStatus = res.status;
+    if (res.ok && json) return json;
+    if (res.status !== 404) break;
+  }
+  throw new Error(`coinos invoice lookup failed (HTTP ${lastStatus})`);
+}
+
+// LNURL-pay fallback minting (no Coinos credentials): resolve our lightning
+// address, request an invoice from its callback, then read the invoice record
+// back publicly to learn paymentHash/id/expiry. Verified live 2026-12-08
+// against pencil@coinos.io (minSendable 1000 msat, commentAllowed 512).
+const lnurlCallbackCache = new Map();
+
+async function lnurlMintInvoice(cfg, { amountSats, memo }) {
+  const addr = cfg.l402.lightningAddress;
+  const at = addr.lastIndexOf("@");
+  if (at <= 0) throw new Error("invalid lightning address for LNURL minting");
+  const user = addr.slice(0, at);
+  const domain = addr.slice(at + 1);
+  let callback = cfg.l402.lnurlCallback
+    ? { url: cfg.l402.lnurlCallback, minSendable: 1000, maxSendable: 100000000000 }
+    : lnurlCallbackCache.get(addr);
+  if (!callback) {
+    const res = await fetchWithTimeout(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`, {}, L402_TIMEOUT_MS);
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json || json.tag !== "payRequest" || !json.callback) {
+      throw new Error(`lnurlp resolve failed (HTTP ${res.status})`);
+    }
+    callback = { url: String(json.callback), minSendable: Number(json.minSendable || 0), maxSendable: Number(json.maxSendable || 0) };
+    lnurlCallbackCache.set(addr, callback);
+  }
+  const amountMsat = amountSats * 1000;
+  if (amountMsat < callback.minSendable || (callback.maxSendable && amountMsat > callback.maxSendable)) {
+    throw new Error("amount outside LNURL sendable range");
+  }
+  const cbUrl = new URL(callback.url);
+  cbUrl.searchParams.set("amount", String(amountMsat));
+  if (memo) cbUrl.searchParams.set("comment", memo.slice(0, 512));
+  const cbRes = await fetchWithTimeout(cbUrl.toString(), {}, L402_TIMEOUT_MS);
+  const cbJson = await cbRes.json().catch(() => null);
+  const bolt11 = cbJson && cbJson.pr;
+  if (!cbRes.ok || !bolt11) throw new Error(`lnurl invoice request failed (HTTP ${cbRes.status})`);
+  // Read the invoice record back (public) for paymentHash/id/expiry.
+  const { res, json } = await coinosFetch(cfg, `/invoice/${encodeURIComponent(bolt11)}`);
+  const paymentHash = json && json.paymentHash;
+  if (!res.ok || !/^[0-9a-fA-F]{64}$/.test(String(paymentHash || ""))) {
+    throw new Error(`lnurl invoice readback failed (HTTP ${res.status})`);
+  }
+  const createdMs = Number(json.created || Date.now());
+  const expirySec = Number(json.expiry || 0);
+  return {
+    invoiceId: json.id || null,
+    bolt11: String(bolt11),
+    paymentHashHex: String(paymentHash).toLowerCase(),
+    amountSats: Number(json.amount) || amountSats,
+    expiryEpochSec: expirySec > 0 ? Math.floor(createdMs / 1000) + expirySec : Math.floor(Date.now() / 1000) + cfg.l402.invoiceExpirySec,
+  };
+}
+
+// --- Pricing: 0.01 USD worth of sats at the live BTC price (min 10 sats) ---
+
+let l402PriceCache = null;
+
+async function l402PriceSats(cfg) {
+  if (cfg.l402.priceSatsOverride) {
+    return { sats: Math.max(cfg.l402.minSats, cfg.l402.priceSatsOverride), btcUsd: null, source: "fixed-override" };
+  }
+  const now = Date.now();
+  if (l402PriceCache && l402PriceCache.url === cfg.l402.btcPriceUrl && now - l402PriceCache.at < L402_PRICE_CACHE_MS) {
+    return l402PriceCache.value;
+  }
+  try {
+    const res = await fetchWithTimeout(cfg.l402.btcPriceUrl, {}, 8000);
+    const json = await res.json();
+    const usd = Number(json && json.bitcoin && json.bitcoin.usd);
+    if (!res.ok || !Number.isFinite(usd) || usd <= 0) throw new Error("bad price feed");
+    const sats = Math.max(cfg.l402.minSats, Math.ceil((0.01 / usd) * 1e8));
+    const value = { sats, btcUsd: usd, source: "coingecko" };
+    l402PriceCache = { url: cfg.l402.btcPriceUrl, at: now, value };
+    return value;
+  } catch {
+    if (l402PriceCache && l402PriceCache.url === cfg.l402.btcPriceUrl) return { ...l402PriceCache.value, source: "stale-cache" };
+    return { sats: Math.max(cfg.l402.minSats, cfg.l402.fallbackSats), btcUsd: null, source: "fallback" };
+  }
+}
+
+// --- Replay store: one payment hash buys exactly one successful call ---
+
+const l402UsedMemory = new Map(); // paymentHashHex -> expiresAtMs
+
+async function l402UsedHas(cfg, paymentHashHex) {
+  if (cfg.l402Kv) return Boolean(await cfg.l402Kv.get(`l402:used:${paymentHashHex}`));
+  const exp = l402UsedMemory.get(paymentHashHex);
+  if (!exp) return false;
+  if (exp < Date.now()) {
+    l402UsedMemory.delete(paymentHashHex);
+    return false;
+  }
+  return true;
+}
+
+async function l402UsedMark(cfg, paymentHashHex, ttlSec) {
+  if (cfg.l402Kv) {
+    await cfg.l402Kv.put(`l402:used:${paymentHashHex}`, "1", { expirationTtl: Math.max(60, ttlSec) });
+    return;
+  }
+  if (l402UsedMemory.size > 10000) {
+    const now = Date.now();
+    for (const [k, v] of l402UsedMemory) if (v < now) l402UsedMemory.delete(k);
+  }
+  l402UsedMemory.set(paymentHashHex, Date.now() + ttlSec * 1000);
+}
+
+async function l402UsedUnmark(cfg, paymentHashHex) {
+  if (cfg.l402Kv) {
+    await cfg.l402Kv.delete(`l402:used:${paymentHashHex}`);
+    return;
+  }
+  l402UsedMemory.delete(paymentHashHex);
+}
+
+// --- Challenge construction ---
+
+async function buildL402Terms(cfg, route, baseUrl) {
+  const price = await l402PriceSats(cfg);
+  const memo = `x402-seller L402 ${route.path}`;
+  let invoice;
+  let expiresAtSec;
+  if (cfg.l402.hasApiAuth) {
+    invoice = await coinosCreateInvoice(cfg, { amountSats: price.sats, memo });
+    expiresAtSec = Math.floor(Date.now() / 1000) + cfg.l402.invoiceExpirySec;
+  } else {
+    invoice = await lnurlMintInvoice(cfg, { amountSats: price.sats, memo });
+    // LNURL invoices carry their own (longer) expiry; bind the macaroon to it so
+    // a paid invoice never outlives its credential.
+    expiresAtSec = invoice.expiryEpochSec;
+  }
+  const caveats = [
+    `endpoint=${route.path}`,
+    `amount_sats=${invoice.amountSats}`,
+    `expiry=${expiresAtSec}`,
+    "uses=1",
+  ];
+  if (invoice.invoiceId) caveats.push(`invoice_id=${invoice.invoiceId}`);
+  const location = (() => {
+    try {
+      return new URL(baseUrl).host;
+    } catch {
+      return "x402-seller";
+    }
+  })();
+  const macaroon = await mintMacaroon(cfg, { paymentHashHex: invoice.paymentHashHex, caveats, location });
+  return {
+    macaroon,
+    invoice: invoice.bolt11,
+    paymentHash: invoice.paymentHashHex,
+    invoiceId: invoice.invoiceId,
+    amountSats: invoice.amountSats,
+    btcUsd: price.btcUsd,
+    priceSource: price.source,
+    expiresAt: new Date(expiresAtSec * 1000).toISOString(),
+  };
+}
+
+function l402BodyBlock(cfg, terms) {
+  return {
+    scheme: "L402",
+    network: "bitcoin-lightning",
+    macaroon: terms.macaroon,
+    invoice: terms.invoice,
+    paymentHash: terms.paymentHash,
+    amountSats: terms.amountSats,
+    priceUsd: "0.01",
+    btcUsd: terms.btcUsd,
+    priceSource: terms.priceSource,
+    lightningAddress: cfg.l402.lightningAddress,
+    expiresAt: terms.expiresAt,
+    instructions:
+      "Pay the BOLT11 invoice, then retry this request with header " +
+      "Authorization: L402 <macaroon>:<preimage> (preimage as 64-char hex). " +
+      "Each credential buys exactly one successful call and expires with the invoice.",
+  };
+}
+
+function dualChallengeWithTerms(cfg, route, baseUrl, error, terms) {
+  const resourceUrl = baseUrl + route.path;
+  const v2 = buildRequirementsV2(cfg, route);
+  const headerJson = {
+    x402Version: 2,
+    error,
+    resource: { url: resourceUrl, description: route.description, mimeType: "application/json" },
+    accepts: [v2],
+    extensions: { bazaar: bazaarExtension(route) },
+  };
+  const bodyJson = {
+    ...headerJson,
+    accepts: [v2, buildRequirementsV1(cfg, route, resourceUrl)],
+    l402: l402BodyBlock(cfg, terms),
+  };
+  return new Response(JSON.stringify(bodyJson), {
+    status: 402,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "PAYMENT-REQUIRED": b64encode(JSON.stringify(headerJson)),
+      "WWW-Authenticate": `L402 macaroon="${terms.macaroon}", invoice="${terms.invoice}"`,
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+async function dualChallengeResponse(cfg, route, baseUrl, error) {
+  try {
+    const terms = await buildL402Terms(cfg, route, baseUrl);
+    return dualChallengeWithTerms(cfg, route, baseUrl, error, terms);
+  } catch {
+    // Lightning channel unavailable right now: fall back to the x402-only challenge
+    // so the USDC path keeps working; note the degradation in the body.
+    const res = challengeResponse(cfg, route, baseUrl, error);
+    const body = await res.json();
+    body.l402 = { scheme: "L402", available: false, reason: "lightning channel temporarily unavailable" };
+    return new Response(JSON.stringify(body), { status: 402, headers: res.headers });
+  }
+}
+
+// --- L402 paid handling: verify credential -> confirm settlement -> run handler ---
+
+async function handleL402Paid(request, cfg, route, url, authHeader) {
+  const baseUrl = baseUrlFor(request, cfg);
+  const credential = parseL402Credential(authHeader);
+  if (!credential) {
+    return dualChallengeResponse(cfg, route, baseUrl, "malformed L402 credential: expected Authorization: L402 <macaroon>:<preimage>");
+  }
+  const verified = await verifyMacaroon(cfg, credential.macaroon);
+  if (!verified.ok) {
+    return dualChallengeResponse(cfg, route, baseUrl, `L402 credential rejected: ${verified.error}`);
+  }
+  const { paymentHashHex, caveats } = verified;
+  if (caveats.endpoint !== route.path) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: macaroon is bound to a different endpoint");
+  }
+  const expirySec = Number.parseInt(caveats.expiry || "", 10);
+  if (!Number.isSafeInteger(expirySec) || expirySec * 1000 <= Date.now()) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: macaroon expired");
+  }
+  const amountSats = Number.parseInt(caveats.amount_sats || "", 10);
+  if (!Number.isSafeInteger(amountSats) || amountSats <= 0) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: bad amount caveat");
+  }
+  const preimage = parsePreimage(credential.preimage);
+  if (!preimage || bytesToHex(await sha256Bytes(preimage)) !== paymentHashHex) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: preimage does not match the invoice payment hash");
+  }
+  if (await l402UsedHas(cfg, paymentHashHex)) {
+    return jsonResponse({ error: "l402_credential_already_used", charged: false }, 409);
+  }
+  if (!rateCheck(clientIp(request), "paid")) {
+    return jsonResponse({ error: "rate_limited", charged: false }, 429);
+  }
+
+  // Double-confirm settlement with Coinos: the preimage proves payment
+  // cryptographically, the API check confirms our custodial balance was credited.
+  let invoice;
+  try {
+    invoice = await coinosGetInvoice(cfg, paymentHashHex, caveats.invoice_id || null);
+  } catch (e) {
+    return jsonResponse({ error: "lightning_provider_unavailable", detail: String(e.message || e), charged: false }, 502);
+  }
+  const received = Number(invoice.received || 0);
+  const invoiceAmount = Number(invoice.amount || 0);
+  // Binding checks: the fetched invoice must be the one the macaroon commits to,
+  // and (when the record names its owner) it must belong to our Coinos account.
+  const invoicePaymentHash = String(invoice.paymentHash || "").toLowerCase();
+  if (invoicePaymentHash && invoicePaymentHash !== paymentHashHex) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: invoice record does not match macaroon payment hash");
+  }
+  const invoiceOwner = invoice.user && invoice.user.username;
+  if (invoiceOwner && String(invoiceOwner).toLowerCase() !== cfg.l402.username.toLowerCase()) {
+    return dualChallengeResponse(cfg, route, baseUrl, "L402 credential rejected: invoice does not belong to this service");
+  }
+  if (invoiceAmount !== amountSats || received < amountSats) {
+    // Re-issue the SAME challenge (same macaroon + invoice) so a buyer whose
+    // payment is still settling can simply retry; do not mint a second invoice.
+    const terms = {
+      macaroon: credential.macaroon,
+      invoice: String(invoice.text || invoice.hash || ""),
+      paymentHash: paymentHashHex,
+      invoiceId: invoice.id || caveats.invoice_id || null,
+      amountSats,
+      btcUsd: null,
+      priceSource: "existing-invoice",
+      expiresAt: new Date(expirySec * 1000).toISOString(),
+    };
+    return dualChallengeWithTerms(cfg, route, baseUrl, "lightning invoice not settled yet; pay it, then retry with the same credential", terms);
+  }
+
+  // Mark used before running the handler; unmark on handler failure so the buyer
+  // can fix the request and retry with the same credential until expiry.
+  const ttlSec = Math.max(60, expirySec - Math.floor(Date.now() / 1000));
+  await l402UsedMark(cfg, paymentHashHex, ttlSec);
+  let result;
+  try {
+    result = await route.handler(url.searchParams, cfg);
+  } catch (e) {
+    result = { status: 502, body: { error: "handler_failed", detail: String(e.message || e), charged: false } };
+  }
+  if (result.status >= 400) {
+    await l402UsedUnmark(cfg, paymentHashHex);
+    return jsonResponse({ ...result.body, charged: false, l402CredentialReusableUntil: new Date(expirySec * 1000).toISOString() }, result.status);
+  }
+
+  const body = {
+    ...result.body,
+    payment: {
+      method: "l402",
+      network: "bitcoin-lightning",
+      amountSats,
+      amountUsd: route.priceUsd,
+      paymentHash: paymentHashHex,
+      invoiceId: invoice.id || caveats.invoice_id || null,
+      lightningAddress: cfg.l402.lightningAddress,
+    },
+  };
+  return jsonResponse(body, 200);
+}
+
+// ---------------------------------------------------------------------------
 // Paid route handling: verify -> run handler -> settle -> deliver
 // ---------------------------------------------------------------------------
 
 async function handlePaid(request, cfg, route, url) {
   const baseUrl = baseUrlFor(request, cfg);
+  const l402EnabledForRoute = Boolean(route.l402 && cfg.l402.enabled);
+  const authHeader = request.headers.get("authorization") || "";
+  if (l402EnabledForRoute && /^(?:L402|LSAT)\s+\S+/i.test(authHeader)) {
+    return handleL402Paid(request, cfg, route, url, authHeader);
+  }
   const sigHeader = request.headers.get("payment-signature");
   const xPayHeader = request.headers.get("x-payment");
   const raw = sigHeader || xPayHeader;
   if (!raw) {
+    if (l402EnabledForRoute) {
+      return dualChallengeResponse(
+        cfg,
+        route,
+        baseUrl,
+        "payment required: retry with x402 PAYMENT-SIGNATURE (USDC on Base) or L402 Authorization (Lightning sats)"
+      );
+    }
     return challengeResponse(cfg, route, baseUrl, "PAYMENT-SIGNATURE header is required");
   }
   const version = sigHeader ? 2 : 1;
@@ -1815,7 +2441,7 @@ async function handlePaid(request, cfg, route, url) {
 // Free routes: info, health, OpenAPI, well-known, llms.txt
 // ---------------------------------------------------------------------------
 
-function serviceInfo(cfg, baseUrl) {
+function serviceInfo(cfg, baseUrl, l402Price = null) {
   return {
     service: SERVICE.name,
     version: SERVICE.version,
@@ -1830,11 +2456,26 @@ function serviceInfo(cfg, baseUrl) {
       facilitator: cfg.facilitator,
       note: "Call a paid route without payment to receive HTTP 402 with machine-readable terms (PAYMENT-REQUIRED header). Sign the exact USDC amount and retry with PAYMENT-SIGNATURE. Calls that fail on this service are not charged.",
     },
+    l402: cfg.l402.enabled
+      ? {
+          protocol: "L402",
+          network: "bitcoin-lightning",
+          lightningAddress: cfg.l402.lightningAddress,
+          priceUsd: "0.01",
+          priceSats: l402Price ? l402Price.sats : null,
+          btcUsd: l402Price ? l402Price.btcUsd : null,
+          priceSource: l402Price ? l402Price.source : null,
+          endpoints: ROUTES.filter((r) => r.l402).map((r) => r.path),
+          note: "On L402 endpoints the 402 response also carries WWW-Authenticate: L402 macaroon/invoice. Pay the BOLT11 invoice and retry with Authorization: L402 <macaroon>:<preimage hex>. Each credential buys one successful call; a failed call leaves the credential reusable until expiry.",
+        }
+      : { protocol: "L402", enabled: false },
     endpoints: ROUTES.map((r) => ({
       method: "GET",
       path: r.path,
       url: baseUrl + r.path,
       priceUsd: r.priceUsd,
+      paymentMethods: r.l402 && cfg.l402.enabled ? ["x402", "l402"] : ["x402"],
+      ...(r.l402 && cfg.l402.enabled ? { priceSats: l402Price ? l402Price.sats : null } : {}),
       description: r.description,
       params: r.params,
     })),
@@ -1843,9 +2484,10 @@ function serviceInfo(cfg, baseUrl) {
   };
 }
 
-function openApiDoc(cfg, baseUrl) {
+function openApiDoc(cfg, baseUrl, l402Price = null) {
   const paths = {};
   for (const r of ROUTES) {
+    const l402ForRoute = Boolean(r.l402 && cfg.l402.enabled);
     paths[r.path] = {
       get: {
         operationId: r.operationId,
@@ -1855,6 +2497,21 @@ function openApiDoc(cfg, baseUrl) {
           price: { mode: "fixed", currency: "USD", amount: r.priceUsd },
           protocols: [{ x402: {} }],
         },
+        ...(l402ForRoute
+          ? {
+              "x-l402": {
+                scheme: "L402",
+                network: "bitcoin-lightning",
+                priceUsd: r.priceUsd,
+                priceSats: l402Price ? l402Price.sats : null,
+                btcUsd: l402Price ? l402Price.btcUsd : null,
+                lightningAddress: cfg.l402.lightningAddress,
+                challengeHeader: 'WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"',
+                credentialHeader: "Authorization: L402 <macaroon>:<preimage hex>",
+                singleUse: true,
+              },
+            }
+          : {}),
         parameters: r.params.map((p) => ({
           name: p.name,
           in: "query",
@@ -1864,9 +2521,14 @@ function openApiDoc(cfg, baseUrl) {
           example: p.example,
         })),
         responses: {
-          "200": { description: "Result (payment settled; PAYMENT-RESPONSE header carries the settlement transaction)" },
+          "200": { description: "Result (payment settled; PAYMENT-RESPONSE header carries the settlement transaction for x402)" },
           "400": { description: "Invalid input (not charged)" },
-          "402": { description: "Payment Required (x402 terms in the PAYMENT-REQUIRED header)" },
+          "402": {
+            description: l402ForRoute
+              ? "Payment Required (x402 terms in the PAYMENT-REQUIRED header; L402 macaroon + Lightning invoice in the WWW-Authenticate header)"
+              : "Payment Required (x402 terms in the PAYMENT-REQUIRED header)",
+          },
+          "409": { description: "Payment credential already used (not charged again)" },
           "502": { description: "Upstream/facilitator failure (not charged)" },
         },
       },
@@ -1876,26 +2538,37 @@ function openApiDoc(cfg, baseUrl) {
   paths["/"] = { get: { operationId: "service_info", responses: { "200": { description: "Service info (free)" } } } };
   return {
     openapi: "3.1.0",
-    info: { title: "x402-seller — Base USDC pay-per-call data services", version: SERVICE.version, description: SERVICE.description },
+    info: {
+      title: "x402-seller — pay-per-call data services (x402 USDC + L402 Lightning)",
+      version: SERVICE.version,
+      description: SERVICE.description,
+    },
     servers: [{ url: baseUrl }],
     paths,
   };
 }
 
-function llmsTxt(cfg, baseUrl) {
+function llmsTxt(cfg, baseUrl, l402Price = null) {
   const lines = [
     "# x402-seller",
     "",
     SERVICE.description,
     "",
-    `Payment: x402 v2, USDC on Base (${cfg.caip2}), asset ${cfg.usdc}, payTo ${cfg.payTo}, facilitator ${cfg.facilitator}.`,
-    "How to pay: GET a paid route without payment -> HTTP 402 with PAYMENT-REQUIRED header (base64 JSON terms) -> sign the exact USDC EIP-3009 authorization -> retry with PAYMENT-SIGNATURE header -> 200 with PAYMENT-RESPONSE header. Failed calls are not charged.",
-    "",
-    "## Paid endpoints",
+    `Payment (x402): x402 v2, USDC on Base (${cfg.caip2}), asset ${cfg.usdc}, payTo ${cfg.payTo}, facilitator ${cfg.facilitator}.`,
+    "How to pay with x402: GET a paid route without payment -> HTTP 402 with PAYMENT-REQUIRED header (base64 JSON terms) -> sign the exact USDC EIP-3009 authorization -> retry with PAYMENT-SIGNATURE header -> 200 with PAYMENT-RESPONSE header. Failed calls are not charged.",
     "",
   ];
+  if (cfg.l402.enabled) {
+    lines.push(
+      `Payment (L402): Bitcoin Lightning, ${l402Price ? l402Price.sats : "dynamic"} sats per call (= $0.01 at the live BTC price${l402Price && l402Price.btcUsd ? `, BTC $${l402Price.btcUsd}` : ""}), lightning address ${cfg.l402.lightningAddress}. L402 is accepted on: ${ROUTES.filter((r) => r.l402).map((r) => r.path).join(", ")}.`,
+      "How to pay with L402: GET an L402 endpoint without payment -> HTTP 402 with WWW-Authenticate: L402 macaroon/invoice -> pay the BOLT11 invoice -> retry with Authorization: L402 <macaroon>:<preimage hex> -> 200. Each credential buys one successful call; a failed call leaves it reusable until expiry.",
+      ""
+    );
+  }
+  lines.push("## Paid endpoints", "");
   for (const r of ROUTES) {
-    lines.push(`### GET ${baseUrl}${r.path} — $${r.priceUsd} USDC`);
+    const l402Note = r.l402 && cfg.l402.enabled ? ` or ${l402Price ? l402Price.sats : "dynamic"} sats via L402` : "";
+    lines.push(`### GET ${baseUrl}${r.path} — $${r.priceUsd} USDC${l402Note}`);
     lines.push(r.description);
     for (const p of r.params) {
       lines.push(`- query \`${p.name}\`${p.required ? " (required)" : " (optional)"}: ${p.description}. Example: ${p.example}`);
@@ -1938,19 +2611,20 @@ export async function handleRequest(request, env = {}) {
     isHead ? new Response(null, { status: res.status, headers: res.headers }) : res;
 
   const baseUrl = baseUrlFor(request, cfg);
+  const l402Price = cfg.l402.enabled ? await l402PriceSats(cfg) : null;
   if (path === "/health") {
-    return finish(jsonResponse({ ok: true, service: SERVICE.name, version: SERVICE.version, network: cfg.caip2, time: new Date().toISOString() }));
+    return finish(jsonResponse({ ok: true, service: SERVICE.name, version: SERVICE.version, network: cfg.caip2, l402: cfg.l402.enabled, time: new Date().toISOString() }));
   }
-  if (path === "/") return finish(jsonResponse(serviceInfo(cfg, baseUrl)));
-  if (path === "/openapi.json") return finish(jsonResponse(openApiDoc(cfg, baseUrl)));
+  if (path === "/") return finish(jsonResponse(serviceInfo(cfg, baseUrl, l402Price)));
+  if (path === "/openapi.json") return finish(jsonResponse(openApiDoc(cfg, baseUrl, l402Price)));
   if (path === "/.well-known/x402" || path === "/.well-known/x402.json") {
     return finish(jsonResponse({ version: 1, resources: ROUTES.map((r) => baseUrl + r.path) }));
   }
   if (path === "/.well-known/x402-service.json") {
-    return finish(jsonResponse(serviceInfo(cfg, baseUrl)));
+    return finish(jsonResponse(serviceInfo(cfg, baseUrl, l402Price)));
   }
   if (path === "/llms.txt") {
-    return finish(new Response(llmsTxt(cfg, baseUrl), {
+    return finish(new Response(llmsTxt(cfg, baseUrl, l402Price), {
       status: 200,
       headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...CORS_HEADERS },
     }));
@@ -1978,4 +2652,19 @@ export const _internals = {
   formatUnits,
   b64encode,
   b64decode,
+  l402: {
+    mintMacaroon,
+    parseMacaroon,
+    verifyMacaroon,
+    parseL402Credential,
+    parsePreimage,
+    l402PriceSats,
+    buildL402Terms,
+    coinosCreateInvoice,
+    coinosGetInvoice,
+    lnurlMintInvoice,
+    hexToBytes,
+    bytesToHex,
+    sha256Bytes,
+  },
 };

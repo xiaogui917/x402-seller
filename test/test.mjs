@@ -1,8 +1,10 @@
 // Self-tests: node --test test/test.mjs
 // No real payment is made. The forged-signature case calls the facilitator's read-only
 // /verify endpoint only. Network-dependent cases skip (not fail) when the network is down.
-import { test } from "node:test";
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { handleRequest, _internals } from "../src/core.mjs";
 
 const ENV = {
@@ -319,4 +321,341 @@ test("usdc-flow handler days=1 full coverage", async (t) => {
   assert.equal(r.body.coverage, "full");
   assert.ok(Array.isArray(r.body.transfers));
   assert.ok(r.body.scannedBlocks > 40000);
+});
+
+// ---------------------------------------------------------------------------
+// L402 channel tests against a stub Coinos API (no real sats move).
+// The stub mints invoices with known preimages so tests can pay them locally.
+// ---------------------------------------------------------------------------
+
+const stubInvoices = new Map(); // paymentHash -> {id, preimageHex, amount, received, text}
+let stubLogins = 0;
+let stubServer;
+let stubBase;
+
+function stubInvoiceView(inv) {
+  return {
+    id: inv.id,
+    hash: inv.text,
+    text: inv.text,
+    paymentHash: inv.paymentHash,
+    amount: inv.amount,
+    received: inv.received,
+    memo: inv.memo,
+    type: "lightning",
+    created: inv.created,
+    expiry: 2592000,
+    user: { username: "pencil" },
+  };
+}
+
+function stubMint(amount, memo) {
+  const preimage = randomBytes(32);
+  const paymentHash = createHash("sha256").update(preimage).digest("hex");
+  const inv = {
+    id: randomUUID(),
+    paymentHash,
+    preimageHex: preimage.toString("hex"),
+    amount,
+    received: 0,
+    memo: memo || "",
+    created: Date.now(),
+    text: "lnbc-stub-" + paymentHash,
+  };
+  stubInvoices.set(paymentHash, inv);
+  return inv;
+}
+
+before(async () => {
+  stubServer = createServer(async (req, res) => {
+    const send = (status, obj) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && url.pathname === "/login") {
+      stubLogins++;
+      if (body.username === "pencil" && body.password === "stub-password") return send(200, { token: "stub-jwt" });
+      return send(401, { error: "bad login" });
+    }
+    if (req.method === "GET" && url.pathname === "/price") {
+      return send(200, { bitcoin: { usd: Number(url.searchParams.get("usd") || 47638) } });
+    }
+    if (req.method === "GET" && url.pathname === "/lnurl/callback") {
+      const amountMsat = Number(url.searchParams.get("amount") || 0);
+      const inv = stubMint(Math.floor(amountMsat / 1000), url.searchParams.get("comment") || "");
+      return send(200, { pr: inv.text, routes: [], verify: stubBase + "/lnurl/verify/" + inv.id });
+    }
+    const vm = url.pathname.match(/^\/lnurl\/verify\/(.+)$/);
+    if (req.method === "GET" && vm) {
+      const inv = [...stubInvoices.values()].find((i) => i.id === decodeURIComponent(vm[1]));
+      if (!inv) return send(404, { status: "ERROR" });
+      const settled = inv.received >= inv.amount && inv.amount > 0;
+      return send(200, { status: "OK", settled, preimage: settled ? inv.preimageHex : null, pr: inv.text });
+    }
+    // Invoice fetch is public on real Coinos (by id or bolt11; bare payment-hash
+    // lookup is unreliable there, so the stub mirrors that with a 404).
+    const gm = url.pathname.match(/^\/invoice\/(.+)$/);
+    if (req.method === "GET" && gm) {
+      const key = decodeURIComponent(gm[1]);
+      const inv = [...stubInvoices.values()].find((i) => i.id === key || i.text === key);
+      if (!inv) return send(404, { error: "invoice not found" });
+      return send(200, stubInvoiceView(inv));
+    }
+    const auth = req.headers.authorization || "";
+    if (auth !== "Bearer stub-token" && auth !== "Bearer stub-jwt") return send(401, { error: "unauthorized" });
+    if (req.method === "POST" && url.pathname === "/invoice") {
+      const amount = Number(body.invoice && body.invoice.amount);
+      const inv = stubMint(amount, (body.invoice && body.invoice.memo) || "");
+      return send(200, stubInvoiceView(inv));
+    }
+    return send(404, { error: "not found" });
+  });
+  await new Promise((resolve) => stubServer.listen(0, "127.0.0.1", resolve));
+  stubBase = `http://127.0.0.1:${stubServer.address().port}`;
+});
+
+after(async () => {
+  if (stubServer) await new Promise((resolve) => stubServer.close(resolve));
+});
+
+const L402_KEY = "ab".repeat(32);
+const envL402 = () => ({
+  ...ENV,
+  COINOS_API_URL: stubBase,
+  COINOS_TOKEN: "stub-token",
+  L402_MACAROON_KEY: L402_KEY,
+  L402_PRICE_SATS: "21",
+});
+const callL402 = (path, headers = {}, env = envL402()) =>
+  handleRequest(new Request("http://localhost:4021" + path, { headers }), env);
+
+function parseWwwAuthenticate(header) {
+  const m = String(header || "").match(/^L402 macaroon="([^"]+)", invoice="([^"]+)"$/);
+  assert.ok(m, "WWW-Authenticate is a well-formed L402 challenge: " + header);
+  return { macaroon: m[1], invoice: m[2] };
+}
+
+async function l402Challenge(path, env) {
+  const res = await callL402(path, {}, env);
+  assert.equal(res.status, 402);
+  const { macaroon, invoice } = parseWwwAuthenticate(res.headers.get("www-authenticate"));
+  const parsed = _internals.l402.parseMacaroon(macaroon);
+  assert.ok(parsed, "macaroon parses");
+  const inv = stubInvoices.get(parsed.paymentHashHex);
+  assert.ok(inv, "stub invoice exists for macaroon payment hash");
+  assert.equal(invoice, inv.text);
+  return { res, macaroon, invoice, parsed, inv };
+}
+
+test("L402 unpaid challenge carries macaroon+invoice alongside x402 terms", async () => {
+  const { res, parsed, inv } = await l402Challenge("/v1/payment-verify?tx=0x" + "0".repeat(64));
+  const body = await res.json();
+  assert.equal(body.accepts.length, 2); // x402 v2 + v1 still present
+  assert.equal(body.l402.scheme, "L402");
+  assert.equal(body.l402.amountSats, 21);
+  assert.equal(body.l402.paymentHash, parsed.paymentHashHex);
+  assert.equal(body.l402.lightningAddress, "pencil@coinos.io");
+  assert.equal(inv.amount, 21);
+  assert.ok(inv.memo.includes("/v1/payment-verify"));
+  const caveats = Object.fromEntries(parsed.caveats.map((c) => c.split(/=(.*)/s).slice(0, 2)));
+  assert.equal(caveats.endpoint, "/v1/payment-verify");
+  assert.equal(caveats.amount_sats, "21");
+  assert.equal(caveats.uses, "1");
+  assert.ok(Number(caveats.expiry) > Math.floor(Date.now() / 1000));
+});
+
+test("L402 not offered on x402-only routes or when disabled", async () => {
+  const res = await callL402("/v1/summarize?url=https://example.com");
+  assert.equal(res.status, 402);
+  assert.equal(res.headers.get("www-authenticate"), null);
+  const res2 = await call("/v1/payment-verify?tx=0x" + "0".repeat(64));
+  assert.equal(res2.status, 402);
+  assert.equal(res2.headers.get("www-authenticate"), null);
+});
+
+test("L402 forged preimage is rejected", async () => {
+  const { macaroon } = await l402Challenge("/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+  const forged = randomBytes(32).toString("hex");
+  const res = await callL402("/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", {
+    authorization: `L402 ${macaroon}:${forged}`,
+  });
+  assert.equal(res.status, 402);
+});
+
+test("L402 tampered macaroon is rejected", async () => {
+  const { macaroon, inv } = await l402Challenge("/v1/wallet-profile?address=" + ENV.PAY_TO);
+  const bytes = Buffer.from(macaroon, "base64");
+  const idx = bytes.indexOf("amount_sats=");
+  assert.ok(idx > 0);
+  bytes[idx + "amount_sats=".length] ^= 1; // flip the charged amount digit
+  const tampered = bytes.toString("base64");
+  const res = await callL402("/v1/wallet-profile?address=" + ENV.PAY_TO, {
+    authorization: `L402 ${tampered}:${inv.preimageHex}`,
+  });
+  assert.equal(res.status, 402);
+});
+
+test("L402 macaroon bound to another endpoint is rejected", async () => {
+  const { macaroon, inv } = await l402Challenge("/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+  inv.received = inv.amount;
+  const res = await callL402("/v1/payment-verify?tx=0x" + "0".repeat(64), {
+    authorization: `L402 ${macaroon}:${inv.preimageHex}`,
+  });
+  assert.equal(res.status, 402);
+});
+
+test("L402 correct preimage but unsettled invoice re-issues same challenge", async () => {
+  const { macaroon, inv } = await l402Challenge("/v1/payment-verify?tx=0x" + "0".repeat(64));
+  const res = await callL402("/v1/payment-verify?tx=0x" + "0".repeat(64), {
+    authorization: `L402 ${macaroon}:${inv.preimageHex}`,
+  });
+  assert.equal(res.status, 402);
+  const again = parseWwwAuthenticate(res.headers.get("www-authenticate"));
+  assert.equal(again.macaroon, macaroon);
+  assert.equal(again.invoice, inv.text);
+});
+
+test("L402 full flow: paid credential delivers once, replay is refused", async (t) => {
+  const path = "/v1/payment-verify?tx=0x" + "0".repeat(64);
+  const { macaroon, inv } = await l402Challenge(path);
+  inv.received = inv.amount;
+  const auth = { authorization: `L402 ${macaroon}:${inv.preimageHex}` };
+  const res = await callL402(path, auth);
+  if (res.status === 502) {
+    t.skip("Base RPC unreachable for handler");
+    return;
+  }
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.verdict, "not_found");
+  assert.equal(body.payment.method, "l402");
+  assert.equal(body.payment.amountSats, 21);
+  assert.equal(body.payment.paymentHash, inv.paymentHash);
+  const replay = await callL402(path, auth);
+  assert.equal(replay.status, 409);
+  const replayBody = await replay.json();
+  assert.equal(replayBody.error, "l402_credential_already_used");
+});
+
+test("L402 handler failure leaves credential reusable until expiry", async (t) => {
+  const { macaroon, inv } = await l402Challenge("/v1/payment-verify?tx=garbage");
+  inv.received = inv.amount;
+  const auth = { authorization: `L402 ${macaroon}:${inv.preimageHex}` };
+  const bad = await callL402("/v1/payment-verify?tx=garbage", auth);
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json();
+  assert.ok(badBody.l402CredentialReusableUntil);
+  const good = await callL402("/v1/payment-verify?tx=0x" + "0".repeat(64), auth);
+  if (good.status === 502) {
+    t.skip("Base RPC unreachable for handler");
+    return;
+  }
+  assert.equal(good.status, 200);
+});
+
+test("L402 expired macaroon is rejected", async () => {
+  const cfgL = _internals.resolveConfig(envL402());
+  const macaroon = await _internals.l402.mintMacaroon(cfgL, {
+    paymentHashHex: "11".repeat(32),
+    caveats: ["endpoint=/v1/payment-verify", "amount_sats=21", `expiry=${Math.floor(Date.now() / 1000) - 60}`, "uses=1"],
+    location: "localhost:4021",
+  });
+  const res = await callL402("/v1/payment-verify?tx=0x" + "0".repeat(64), {
+    authorization: `L402 ${macaroon}:${"22".repeat(32)}`,
+  });
+  assert.equal(res.status, 402);
+});
+
+test("L402 macaroon mint/verify roundtrip and signature tamper", async () => {
+  const cfgL = _internals.resolveConfig(envL402());
+  const paymentHashHex = "33".repeat(32);
+  const macaroon = await _internals.l402.mintMacaroon(cfgL, {
+    paymentHashHex,
+    caveats: ["endpoint=/v1/token-safety", "amount_sats=21", "expiry=9999999999", "uses=1"],
+    location: "localhost:4021",
+  });
+  const ok = await _internals.l402.verifyMacaroon(cfgL, macaroon);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.paymentHashHex, paymentHashHex);
+  assert.equal(ok.caveats.endpoint, "/v1/token-safety");
+  const bytes = Buffer.from(macaroon, "base64");
+  bytes[bytes.length - 5] ^= 1; // corrupt signature tail
+  const bad = await _internals.l402.verifyMacaroon(cfgL, bytes.toString("base64"));
+  assert.equal(bad.ok, false);
+});
+
+test("L402 username/password login path mints challenges", async () => {
+  const env = { ...envL402(), COINOS_TOKEN: "", COINOS_USERNAME: "pencil", COINOS_PASSWORD: "stub-password" };
+  const beforeLogins = stubLogins;
+  const { macaroon } = await l402Challenge("/v1/wallet-profile?address=" + ENV.PAY_TO, env);
+  assert.ok(macaroon);
+  assert.ok(stubLogins > beforeLogins, "login endpoint was used");
+});
+
+test("L402 dynamic pricing converts $0.01 at live BTC price with 10-sat floor", async () => {
+  const cfgA = _internals.resolveConfig({ ...envL402(), L402_PRICE_SATS: "", L402_BTC_PRICE_URL: stubBase + "/price?usd=47638" });
+  const a = await _internals.l402.l402PriceSats(cfgA);
+  assert.equal(a.sats, 21); // ceil(0.01 / 47638 * 1e8)
+  assert.equal(a.btcUsd, 47638);
+  const cfgB = _internals.resolveConfig({ ...envL402(), L402_PRICE_SATS: "", L402_BTC_PRICE_URL: stubBase + "/price?usd=200000" });
+  const b = await _internals.l402.l402PriceSats(cfgB);
+  assert.equal(b.sats, 10); // floor
+  const cfgC = _internals.resolveConfig({ ...envL402(), L402_PRICE_SATS: "", L402_BTC_PRICE_URL: stubBase + "/price?usd=bad" });
+  const c = await _internals.l402.l402PriceSats(cfgC);
+  assert.equal(c.sats, 21); // fallback
+  assert.equal(c.source, "fallback");
+});
+
+test("L402 service info and llms.txt advertise the channel when enabled", async () => {
+  const res = await callL402("/");
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.l402.protocol, "L402");
+  assert.equal(body.l402.priceSats, 21);
+  assert.deepEqual(body.l402.endpoints, ["/v1/payment-verify", "/v1/token-safety", "/v1/wallet-profile"]);
+  const pv = body.endpoints.find((e) => e.path === "/v1/payment-verify");
+  assert.deepEqual(pv.paymentMethods, ["x402", "l402"]);
+  const sm = body.endpoints.find((e) => e.path === "/v1/summarize");
+  assert.deepEqual(sm.paymentMethods, ["x402"]);
+  const llms = await (await callL402("/llms.txt")).text();
+  assert.ok(llms.includes("L402"));
+  assert.ok(llms.includes("21 sats"));
+});
+
+test("L402 LNURL fallback mints and settles without Coinos credentials", async (t) => {
+  const env = {
+    ...ENV,
+    COINOS_API_URL: stubBase,
+    L402_MACAROON_KEY: L402_KEY,
+    L402_PRICE_SATS: "21",
+    L402_LNURL_CALLBACK: stubBase + "/lnurl/callback",
+  };
+  const path = "/v1/payment-verify?tx=0x" + "0".repeat(64);
+  const { macaroon, inv, parsed } = await l402Challenge(path, env);
+  assert.equal(inv.amount, 21);
+  assert.ok(inv.memo.includes("/v1/payment-verify"));
+  const caveats = Object.fromEntries(parsed.caveats.map((c) => c.split(/=(.*)/s).slice(0, 2)));
+  // LNURL invoices live 30 days in the stub; the macaroon binds to that expiry.
+  assert.ok(Number(caveats.expiry) > Math.floor(Date.now() / 1000) + 86400);
+  inv.received = inv.amount;
+  const res = await callL402(path, { authorization: `L402 ${macaroon}:${inv.preimageHex}` }, env);
+  if (res.status === 502) {
+    t.skip("Base RPC unreachable for handler");
+    return;
+  }
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.payment.method, "l402");
+  assert.equal(body.payment.amountSats, 21);
+});
+
+test("L402 stays disabled without macaroon key even with LNURL fallback", async () => {
+  const env = { ...ENV, COINOS_API_URL: stubBase, L402_LNURL_CALLBACK: stubBase + "/lnurl/callback" };
+  const res = await callL402("/v1/payment-verify?tx=0x" + "0".repeat(64), {}, env);
+  assert.equal(res.status, 402);
+  assert.equal(res.headers.get("www-authenticate"), null);
 });

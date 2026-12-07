@@ -8,3 +8,16 @@ FACILITATOR_URL = "https://facilitator.payai.network"
 # After the first deploy, set PUBLIC_BASE_URL to the workers.dev URL (or custom domain)
 # and redeploy, so 402 resource URLs and OpenAPI servers point at the public origin.
 PUBLIC_BASE_URL = "https://x402-seller.a005680xyz.workers.dev"
+L402_LIGHTNING_ADDRESS = "pencil@coinos.io"
+
+# L402 secrets (inject, never commit values):
+#   npx wrangler secret put L402_MACAROON_KEY   # >=32 bytes hex; enables L402
+#   npx wrangler secret put COINOS_TOKEN        # read-only token (preferred);
+#                                               # without it L402 mints via LNURL fallback
+
+# L402 replay store (single-use credentials across isolates). Create once:
+#   npx wrangler kv namespace create L402_KV
+# then uncomment and fill the id. Without it, replay guard is per-isolate memory.
+# [[kv_namespaces]]
+# binding = "L402_KV"
+# id = "<namespace-id>"
