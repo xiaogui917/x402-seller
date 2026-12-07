@@ -18,6 +18,6 @@ L402_LIGHTNING_ADDRESS = "pencil@coinos.io"
 # L402 replay store (single-use credentials across isolates). Create once:
 #   npx wrangler kv namespace create L402_KV
 # then uncomment and fill the id. Without it, replay guard is per-isolate memory.
-# [[kv_namespaces]]
-# binding = "L402_KV"
-# id = "<namespace-id>"
+[[kv_namespaces]]
+binding = "L402_KV"
+id = "e1a19146965f4dec98bd434fa9efb7f3"
