@@ -5,11 +5,12 @@
 
 const SERVICE = {
   name: "x402-seller",
-  version: "1.0.0",
+  version: "1.1.0",
   description:
     "Pay-per-call Base USDC data services for AI agents: transaction receipt verification, " +
-    "web page summarization, and address USDC flow reports. Paid per call in USDC on Base via x402; " +
-    "no account, no API key. Failed calls (4xx/5xx from this service) are not charged.",
+    "payment verdicts, token safety checks, wallet profiles, web page summarization, and address " +
+    "USDC flow reports. Paid per call in USDC on Base via x402; no account, no API key. " +
+    "Failed calls (4xx/5xx from this service) are not charged.",
 };
 
 const DEFAULT_PAY_TO = "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b";
@@ -862,6 +863,499 @@ async function usdcFlow(params, cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// Handler 4: payment verdict (decision-oriented receipt check)
+// ---------------------------------------------------------------------------
+
+function formatUnits(atomic, decimals) {
+  const v = BigInt(atomic);
+  const neg = v < 0n;
+  const abs = neg ? -v : v;
+  const base = 10n ** BigInt(decimals);
+  const whole = abs / base;
+  const frac = (abs % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return (neg ? "-" : "") + whole.toString() + (frac ? "." + frac : "");
+}
+
+// Fetch JSON from a free public API; returns {ok, json} or {ok:false, error}. Never throws.
+async function fetchJsonSafe(url, timeoutMs = 8000) {
+  try {
+    const res = await fetchWithTimeout(url, { headers: { accept: "application/json" } }, timeoutMs);
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    return { ok: true, json: await res.json() };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
+async function paymentVerify(params, cfg) {
+  const tx = params.get("tx") || "";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(tx)) {
+    return { status: 400, body: { error: "tx must be a 0x-prefixed 64-hex transaction hash", charged: false } };
+  }
+  const expectedToRaw = params.get("to");
+  if (expectedToRaw && !isAddress(expectedToRaw)) {
+    return { status: 400, body: { error: "to must be a valid EVM address", charged: false } };
+  }
+  const expectedTo = expectedToRaw ? expectedToRaw.toLowerCase() : null;
+  const amountRaw = params.get("amount");
+  const expectedAmount = amountRaw ? parseUsdcToAtomic(amountRaw) : null;
+  if (amountRaw && expectedAmount === null) {
+    return { status: 400, body: { error: "amount must be a USDC decimal like 1.23 (max 6 decimals)", charged: false } };
+  }
+  const minConfRaw = params.get("minConfirmations");
+  const minConfirmations = minConfRaw === null ? 1 : Number(minConfRaw);
+  if (!Number.isInteger(minConfirmations) || minConfirmations < 0) {
+    return { status: 400, body: { error: "minConfirmations must be a non-negative integer", charged: false } };
+  }
+
+  let receiptRes, txRes, latestRes;
+  try {
+    [receiptRes, txRes, latestRes] = await Promise.all([
+      rpcCall(cfg, "eth_getTransactionReceipt", [tx]),
+      rpcCall(cfg, "eth_getTransactionByHash", [tx]),
+      rpcCall(cfg, "eth_blockNumber", []),
+    ]);
+  } catch (e) {
+    return { status: 502, body: { error: "base_rpc_unavailable", detail: String(e.message || e), charged: false } };
+  }
+
+  const checkedAt = new Date().toISOString();
+  const source = { rpc: receiptRes.rpc, chain: cfg.chainName, chainId: cfg.chainId, explorer: `${cfg.explorer}/tx/${tx}` };
+  const expectations = {
+    to: expectedTo,
+    amountUsdc: expectedAmount !== null ? formatAtomic(expectedAmount) : null,
+    minConfirmations,
+  };
+
+  if (!receiptRes.result) {
+    const known = Boolean(txRes.result);
+    return {
+      status: 200,
+      body: {
+        verdict: known ? "pending" : "not_found",
+        readyToRelease: false,
+        txHash: tx,
+        txKnown: known,
+        confirmations: 0,
+        expectations,
+        note: known
+          ? "Transaction is known but has no receipt yet (still pending)."
+          : "No such transaction on this chain (wrong hash, wrong chain, or not yet propagated).",
+        source,
+        checkedAt,
+      },
+    };
+  }
+
+  const receipt = receiptRes.result;
+  const status = receipt.status === "0x1" ? "success" : "reverted";
+  const blockNumber = hexToNumber(receipt.blockNumber);
+  const latest = hexToNumber(latestRes.result);
+  const confirmations = Math.max(0, latest - blockNumber + 1);
+  const confirmed = confirmations >= minConfirmations;
+  const transfers = (receipt.logs || [])
+    .filter(
+      (l) =>
+        l.address.toLowerCase() === cfg.usdc.toLowerCase() &&
+        l.topics && l.topics[0] === TRANSFER_TOPIC && l.topics.length >= 3
+    )
+    .map(decodeTransferLog)
+    .map(({ from, to, amountUsdc, amountAtomic, logIndex }) => ({ from, to, amountUsdc, amountAtomic, logIndex }));
+  let blockTimeIso = null;
+  try {
+    blockTimeIso = await getBlockTimestamp(cfg, receipt.blockNumber);
+  } catch {
+    blockTimeIso = null;
+  }
+
+  const base = {
+    txHash: tx,
+    txStatus: status,
+    blockNumber,
+    blockTimeIso,
+    confirmations,
+    confirmed,
+    expectations,
+    transfers,
+    source,
+    checkedAt,
+  };
+
+  if (status === "reverted") {
+    return { status: 200, body: { ...base, verdict: "reverted", readyToRelease: false, payer: null, receivedUsdc: "0", note: "Transaction reverted on-chain; no USDC moved." } };
+  }
+  if (!transfers.length) {
+    return { status: 200, body: { ...base, verdict: "no_usdc_transfer", readyToRelease: false, payer: null, receivedUsdc: "0", note: "Transaction succeeded but contains no USDC transfer." } };
+  }
+
+  const matched = expectedTo ? transfers.filter((t) => t.to === expectedTo) : transfers;
+  const received = matched.reduce((acc, t) => acc + BigInt(t.amountAtomic), 0n);
+  const payer = matched.length ? matched[0].from : transfers[0].from;
+
+  let verdict;
+  let deltaUsdc = null;
+  if (expectedTo && !matched.length) {
+    verdict = "wrong_recipient";
+  } else if (expectedAmount !== null) {
+    if (received < expectedAmount) verdict = "underpaid";
+    else if (received > expectedAmount) verdict = "overpaid";
+    else verdict = "paid";
+    deltaUsdc = formatAtomic(received - expectedAmount);
+  } else {
+    verdict = "paid";
+  }
+  const readyToRelease = (verdict === "paid" || verdict === "overpaid") && confirmed;
+
+  return {
+    status: 200,
+    body: {
+      ...base,
+      verdict,
+      readyToRelease,
+      payer,
+      receivedUsdc: formatAtomic(received),
+      receivedAtomic: received.toString(),
+      ...(deltaUsdc !== null ? { deltaUsdc } : {}),
+      matchedTransfers: matched.length,
+      ...(readyToRelease ? {} : { note: confirmed ? "Payment does not satisfy the given expectations." : `Awaiting confirmations: ${confirmations}/${minConfirmations}.` }),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Handler 5: token safety check (DexScreener + GoPlus + Blockscout, all free)
+// ---------------------------------------------------------------------------
+
+const GOPLUS_CHAIN_ID = "8453"; // Base mainnet; token-safety is mainnet-only data.
+
+async function tokenSafety(params, cfg) {
+  const addressRaw = params.get("address") || "";
+  if (!isAddress(addressRaw)) {
+    return { status: 400, body: { error: "address must be a valid EVM token contract address", charged: false } };
+  }
+  const address = addressRaw.toLowerCase();
+  if (cfg.chainId !== 8453) {
+    return { status: 400, body: { error: "token-safety is only available on Base mainnet", charged: false } };
+  }
+
+  const [dex, goplus, scout] = await Promise.all([
+    fetchJsonSafe(`https://api.dexscreener.com/latest/dex/tokens/${address}`, 9000),
+    fetchJsonSafe(`https://api.gopluslabs.io/api/v1/token_security/${GOPLUS_CHAIN_ID}?contract_addresses=${address}`, 9000),
+    fetchJsonSafe(`https://base.blockscout.com/api/v2/smart-contracts/${address}`, 7000),
+  ]);
+
+  const sources = {
+    dexscreener: dex.ok ? "ok" : `unavailable (${dex.error})`,
+    goplus: goplus.ok ? "ok" : `unavailable (${goplus.error})`,
+    blockscout: scout.ok ? "ok" : `unavailable (${scout.error})`,
+  };
+  if (!dex.ok && !goplus.ok && !scout.ok) {
+    return { status: 502, body: { error: "all_upstreams_unavailable", sources, charged: false } };
+  }
+
+  // --- DexScreener: market/liquidity signals ---
+  let market = null;
+  let topPair = null;
+  if (dex.ok && dex.json && Array.isArray(dex.json.pairs)) {
+    const pairs = dex.json.pairs.filter((p) => p.chainId === "base");
+    if (pairs.length) {
+      const totalLiquidityUsd = pairs.reduce((a, p) => a + (Number(p.liquidity && p.liquidity.usd) || 0), 0);
+      topPair = [...pairs].sort((a, b) => (Number(b.liquidity && b.liquidity.usd) || 0) - (Number(a.liquidity && a.liquidity.usd) || 0))[0];
+      market = {
+        pairCount: pairs.length,
+        totalLiquidityUsd: Math.round(totalLiquidityUsd * 100) / 100,
+        topPair: {
+          dexId: topPair.dexId || null,
+          pairAddress: topPair.pairAddress || null,
+          liquidityUsd: topPair.liquidity ? topPair.liquidity.usd ?? null : null,
+          priceUsd: topPair.priceUsd ?? null,
+          fdvUsd: topPair.fdv ?? null,
+          volume24hUsd: topPair.volume ? topPair.volume.h24 ?? null : null,
+          pairCreatedAt: topPair.pairCreatedAt ? new Date(topPair.pairCreatedAt).toISOString() : null,
+          url: topPair.url || null,
+        },
+      };
+    }
+  }
+  const tokenMeta =
+    topPair && topPair.baseToken && String(topPair.baseToken.address || "").toLowerCase() === address
+      ? { name: topPair.baseToken.name || null, symbol: topPair.baseToken.symbol || null }
+      : null;
+
+  // --- GoPlus: contract/holder security signals ---
+  let security = null;
+  let holders = null;
+  if (goplus.ok && goplus.json && goplus.json.result) {
+    const g = goplus.json.result[address] || goplus.json.result[addressRaw] || null;
+    if (g) {
+      const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
+      const bool = (v) => (v === undefined || v === null || v === "" ? null : String(v) === "1");
+      const holderList = Array.isArray(g.holders) ? g.holders : [];
+      const top10Percent = holderList.length
+        ? Math.round(holderList.slice(0, 10).reduce((a, h) => a + (Number(h.percent) || 0), 0) * 10000) / 100
+        : null;
+      security = {
+        isHoneypot: bool(g.is_honeypot),
+        buyTaxPercent: num(g.buy_tax) !== null ? num(g.buy_tax) * 100 : null,
+        sellTaxPercent: num(g.sell_tax) !== null ? num(g.sell_tax) * 100 : null,
+        isOpenSource: bool(g.is_open_source),
+        isProxy: bool(g.is_proxy),
+        isMintable: bool(g.is_mintable),
+        canTakeBackOwnership: bool(g.can_take_back_ownership),
+        hiddenOwner: bool(g.hidden_owner),
+        ownerCanChangeBalance: bool(g.owner_change_balance),
+        selfDestruct: bool(g.selfdestruct),
+        externalCall: bool(g.external_call),
+        transferPausable: bool(g.transfer_pausable),
+        isBlacklisted: bool(g.is_blacklisted),
+        ownerAddress: g.owner_address || null,
+        creatorAddress: g.creator_address || null,
+      };
+      holders = {
+        holderCount: num(g.holder_count),
+        top10HolderPercent: top10Percent,
+        topHolderPercent: holderList.length ? Math.round((Number(holderList[0].percent) || 0) * 10000) / 100 : null,
+        topHolders: holderList.slice(0, 5).map((h) => ({
+          address: h.address,
+          percent: Math.round((Number(h.percent) || 0) * 10000) / 100,
+          isContract: String(h.is_contract) === "1",
+          isLocked: String(h.is_locked) === "1",
+        })),
+      };
+    }
+  }
+
+  // --- Blockscout: source verification (best effort) ---
+  let contract = null;
+  if (scout.ok && scout.json && typeof scout.json === "object") {
+    contract = {
+      isVerified: typeof scout.json.is_verified === "boolean" ? scout.json.is_verified : null,
+      name: scout.json.name || null,
+      isProxy: typeof scout.json.is_proxy === "boolean" ? scout.json.is_proxy : null,
+    };
+  }
+
+  // --- Transparent rule-based score ---
+  const flags = [];
+  let score = 100;
+  const deduct = (points, level, message) => {
+    score -= points;
+    flags.push({ level, message });
+  };
+  if (security) {
+    if (security.isHoneypot) deduct(100, "critical", "GoPlus flags this token as a honeypot (buyers may be unable to sell).");
+    if (security.ownerCanChangeBalance) deduct(25, "high", "Owner can change holder balances.");
+    if (security.hiddenOwner) deduct(25, "high", "Hidden owner detected.");
+    if (security.sellTaxPercent !== null && security.sellTaxPercent > 10) deduct(25, "high", `Sell tax is ${security.sellTaxPercent}%.`);
+    else if (security.sellTaxPercent !== null && security.sellTaxPercent > 5) deduct(10, "medium", `Sell tax is ${security.sellTaxPercent}%.`);
+    if (security.buyTaxPercent !== null && security.buyTaxPercent > 10) deduct(10, "medium", `Buy tax is ${security.buyTaxPercent}%.`);
+    if (security.isOpenSource === false) deduct(10, "medium", "Contract source is not open/verified per GoPlus.");
+    if (security.canTakeBackOwnership) deduct(10, "medium", "Ownership can be taken back by the deployer.");
+    if (security.selfDestruct) deduct(10, "medium", "Contract contains selfdestruct.");
+    if (security.transferPausable) deduct(10, "medium", "Transfers can be paused by the owner.");
+    if (security.isProxy) deduct(4, "low", "Proxy contract: logic can be upgraded.");
+    if (security.isMintable) deduct(4, "low", "Token is mintable: supply can increase.");
+    if (security.externalCall) deduct(4, "low", "Contract makes external calls.");
+  }
+  if (holders) {
+    if (holders.topHolderPercent !== null && holders.topHolderPercent > 50) deduct(25, "high", `Top holder controls ${holders.topHolderPercent}% of supply.`);
+    else if (holders.topHolderPercent !== null && holders.topHolderPercent > 30) deduct(10, "medium", `Top holder controls ${holders.topHolderPercent}% of supply.`);
+    if (holders.holderCount !== null && holders.holderCount < 100) deduct(4, "low", `Only ${holders.holderCount} holders.`);
+  }
+  if (market) {
+    if (market.totalLiquidityUsd < 1000) deduct(25, "high", `Total DEX liquidity is only $${market.totalLiquidityUsd}.`);
+    else if (market.totalLiquidityUsd < 10000) deduct(10, "medium", `Total DEX liquidity is $${market.totalLiquidityUsd}.`);
+    const created = market.topPair && market.topPair.pairCreatedAt ? Date.parse(market.topPair.pairCreatedAt) : null;
+    if (created && Date.now() - created < 24 * 3600 * 1000) deduct(4, "low", "Top trading pair is less than 24h old.");
+  } else if (dex.ok) {
+    deduct(10, "medium", "No Base DEX pair found on DexScreener (no visible market liquidity).");
+  }
+  if (contract && contract.isVerified === false) deduct(10, "medium", "Contract source is not verified on Blockscout.");
+  score = Math.max(0, score);
+  const riskLevel = score >= 80 ? "low" : score >= 50 ? "medium" : score >= 25 ? "high" : "critical";
+  const partial = !dex.ok || !goplus.ok;
+
+  return {
+    status: 200,
+    body: {
+      address,
+      token: tokenMeta,
+      riskScore: score,
+      riskLevel,
+      flags,
+      market,
+      security,
+      holders,
+      contract,
+      partialData: partial,
+      sources,
+      disclaimer: "Rule-based signals from public APIs (DexScreener, GoPlus, Blockscout). Not investment advice; a low score does not guarantee safety.",
+      checkedAt: new Date().toISOString(),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Handler 6: wallet profile (balances + recent USDC transfers)
+// ---------------------------------------------------------------------------
+
+async function walletProfile(params, cfg) {
+  const addressRaw = params.get("address") || "";
+  if (!isAddress(addressRaw)) {
+    return { status: 400, body: { error: "address must be a valid EVM address", charged: false } };
+  }
+  const address = addressRaw.toLowerCase();
+  const limitRaw = params.get("limit");
+  let limit = limitRaw === null ? 10 : Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 1) {
+    return { status: 400, body: { error: "limit must be an integer between 1 and 50", charged: false } };
+  }
+  if (limit > 50) limit = 50;
+
+  const balanceOfData = "0x70a08231" + "0".repeat(24) + address.slice(2);
+  let batch;
+  try {
+    batch = await rpcBatch(
+      cfg,
+      [
+        { method: "eth_getBalance", params: [address, "latest"] },
+        { method: "eth_call", params: [{ to: cfg.usdc, data: balanceOfData }, "latest"] },
+        { method: "eth_getTransactionCount", params: [address, "latest"] },
+        { method: "eth_getCode", params: [address, "latest"] },
+        { method: "eth_blockNumber", params: [] },
+      ],
+      Date.now() + 30000
+    );
+  } catch (e) {
+    return { status: 502, body: { error: "base_rpc_unavailable", detail: String(e.message || e), charged: false } };
+  }
+  const [ethBalHex, usdcBalHex, nonceHex, codeHex, latestHex] = batch;
+  const latest = hexToNumber(latestHex);
+  const isContract = Boolean(codeHex && codeHex !== "0x");
+
+  // Recent USDC transfers: Blockscout first (fast), RPC log scan as fallback.
+  let transfers = null;
+  let transferSource = null;
+  let scannedBlocks = null;
+  if (cfg.chainId === 8453) {
+    const scout = await fetchJsonSafe(
+      `https://base.blockscout.com/api/v2/addresses/${address}/token-transfers?token=${cfg.usdc}&type=ERC-20`,
+      8000
+    );
+    if (scout.ok && scout.json && Array.isArray(scout.json.items)) {
+      transfers = scout.json.items.slice(0, limit).map((it) => {
+        const from = (it.from && it.from.hash || "").toLowerCase();
+        const to = (it.to && it.to.hash || "").toLowerCase();
+        const amt = it.total && it.total.value ? it.total.value : "0";
+        return {
+          txHash: it.tx_hash || null,
+          timeIso: it.timestamp || null,
+          direction: from === address && to === address ? "self" : to === address ? "in" : "out",
+          counterparty: to === address ? from : to,
+          amountUsdc: formatAtomic(amt),
+          amountAtomic: String(amt),
+          explorer: it.tx_hash ? `${cfg.explorer}/tx/${it.tx_hash}` : null,
+        };
+      });
+      transferSource = "blockscout";
+    }
+  }
+  if (!transfers) {
+    // Scan newest-first in 10k-block windows until enough transfers or ~7 days covered.
+    const padded = padAddressTopic(address);
+    const found = [];
+    const deadline = Date.now() + 60000;
+    const maxWindows = 30;
+    let end = latest;
+    try {
+      for (let w = 0; w < maxWindows && found.length < limit && end >= 0; w++) {
+        const start = Math.max(0, end - FLOW_CHUNK_BLOCKS + 1);
+        const range = { fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16) };
+        const logs = await rpcBatch(
+          cfg,
+          [
+            { method: "eth_getLogs", params: [{ address: cfg.usdc, topics: [TRANSFER_TOPIC, null, padded], ...range }] },
+            { method: "eth_getLogs", params: [{ address: cfg.usdc, topics: [TRANSFER_TOPIC, padded, null], ...range }] },
+          ],
+          deadline,
+          cfg.logRpcs
+        );
+        const seen = new Set(found.map((f) => `${f.txHash}:${f.logIndex}`));
+        for (const arr of logs) {
+          for (const log of arr || []) {
+            const d = decodeTransferLog(log);
+            const key = `${d.txHash}:${d.logIndex}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            found.push(d);
+          }
+        }
+        scannedBlocks = latest - start + 1;
+        end = start - 1;
+      }
+    } catch {
+      // Degrade: balances still returned, transfers marked unavailable.
+      transfers = null;
+    }
+    if (transfers === null && found.length) transfers = found;
+    if (transfers === null && scannedBlocks !== null) transfers = found;
+    if (Array.isArray(transfers)) {
+      const top = transfers
+        .sort((a, b) => b.blockNumber - a.blockNumber || b.logIndex - a.logIndex)
+        .slice(0, limit);
+      const blockNums = [...new Set(top.map((t) => t.blockNumber))];
+      const timeByBlock = new Map();
+      if (blockNums.length) {
+        try {
+          const blocks = await rpcBatch(
+            cfg,
+            blockNums.map((bn) => ({ method: "eth_getBlockByNumber", params: ["0x" + bn.toString(16), false] })),
+            deadline
+          );
+          blockNums.forEach((bn, i) => {
+            const b = blocks[i];
+            timeByBlock.set(bn, b && b.timestamp ? new Date(hexToNumber(b.timestamp) * 1000).toISOString() : null);
+          });
+        } catch {
+          blockNums.forEach((bn) => timeByBlock.set(bn, null));
+        }
+      }
+      transfers = top.map((t) => ({
+        txHash: t.txHash,
+        blockNumber: t.blockNumber,
+        timeIso: timeByBlock.get(t.blockNumber) ?? null,
+        direction: t.from === address && t.to === address ? "self" : t.to === address ? "in" : "out",
+        counterparty: t.to === address ? t.from : t.to,
+        amountUsdc: t.amountUsdc,
+        amountAtomic: t.amountAtomic,
+        explorer: `${cfg.explorer}/tx/${t.txHash}`,
+      }));
+      transferSource = "rpc_log_scan";
+    }
+  }
+
+  return {
+    status: 200,
+    body: {
+      address,
+      isContract,
+      ethBalance: formatUnits(BigInt(ethBalHex || "0x0"), 18),
+      ethBalanceWei: BigInt(ethBalHex || "0x0").toString(),
+      usdcBalance: formatAtomic(BigInt(usdcBalHex || "0x0")),
+      usdcBalanceAtomic: BigInt(usdcBalHex || "0x0").toString(),
+      txCount: hexToNumber(nonceHex || "0x0"),
+      atBlock: latest,
+      recentUsdcTransfers: transfers,
+      transferSource,
+      ...(scannedBlocks !== null ? { scannedBlocks } : {}),
+      ...(transfers === null ? { note: "Recent-transfer lookup failed on all sources; balances above are still live." } : {}),
+      source: { chain: cfg.chainName, chainId: cfg.chainId, asset: cfg.usdc },
+      checkedAt: new Date().toISOString(),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Routes & discovery metadata (single source of truth for prices)
 // ---------------------------------------------------------------------------
 
@@ -939,6 +1433,80 @@ const ROUTES = [
       topCounterparties: [{ address: "0x111...", totalInUsdc: "0.003", totalOutUsdc: "0", transferCount: 1 }],
       transfers: [{ txHash: "0xabc...", blockNumber: 65596817, timeIso: "2026-12-03T14:50:00.000Z", direction: "in", counterparty: "0x111...", amountUsdc: "0.003", amountAtomic: "3000" }],
       source: { chain: "base", chainId: 8453 }, checkedAt: "2026-12-03T14:51:00.000Z",
+    },
+  },
+  {
+    path: "/v1/payment-verify",
+    operationId: "verify_payment_verdict",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
+    description:
+      "Decision-oriented payment check for a Base USDC transaction: given a tx hash and optional " +
+      "expected recipient, expected amount and minimum confirmations, returns a strict verdict " +
+      "(paid / overpaid / underpaid / wrong_recipient / pending / reverted / not_found), the payer, " +
+      "the amount received, the delta versus expected, and readyToRelease (true only when the payment " +
+      "satisfies expectations and is confirmed). Built for agents that must decide whether to release " +
+      "goods or services. Costs $0.01 USDC per call; invalid input is not charged.",
+    params: [
+      { name: "tx", required: true, description: "Base transaction hash (0x + 64 hex)", example: "0x0000000000000000000000000000000000000000000000000000000000000000" },
+      { name: "to", required: false, description: "Expected USDC recipient address", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "amount", required: false, description: "Expected USDC amount as a decimal, e.g. 1.23", example: "0.01" },
+      { name: "minConfirmations", required: false, description: "Confirmations required for readyToRelease (default 1)", example: "1" },
+    ],
+    handler: paymentVerify,
+    outputExample: {
+      verdict: "paid", readyToRelease: true, txHash: "0xabc...", txStatus: "success",
+      blockNumber: 65596817, confirmations: 12, confirmed: true,
+      expectations: { to: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b", amountUsdc: "0.01", minConfirmations: 1 },
+      payer: "0x111...", receivedUsdc: "0.01", deltaUsdc: "0", matchedTransfers: 1,
+      source: { chain: "base", chainId: 8453 }, checkedAt: "2026-12-08T03:40:00.000Z",
+    },
+  },
+  {
+    path: "/v1/token-safety",
+    operationId: "token_safety_check",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
+    description:
+      "Safety-check a Base token contract before trading or accepting it as payment: DEX liquidity " +
+      "and pair data (DexScreener), honeypot/tax/ownership signals and holder concentration (GoPlus), " +
+      "and source-verification status (Blockscout), combined into a transparent rule-based risk score " +
+      "(0-100) with explicit flags. Missing upstream fields are null, never invented. Costs $0.01 USDC " +
+      "per call; invalid input is not charged.",
+    params: [
+      { name: "address", required: true, description: "Base token contract address", example: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
+    ],
+    handler: tokenSafety,
+    outputExample: {
+      address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      token: { name: "USD Coin", symbol: "USDC" },
+      riskScore: 96, riskLevel: "low", flags: [{ level: "low", message: "Proxy contract: logic can be upgraded." }],
+      market: { pairCount: 120, totalLiquidityUsd: 50000000, topPair: { dexId: "uniswap", liquidityUsd: 20000000, priceUsd: "1.00" } },
+      security: { isHoneypot: false, buyTaxPercent: 0, sellTaxPercent: 0, isOpenSource: true },
+      holders: { holderCount: 12660220, top10HolderPercent: 30.1 },
+      partialData: false, checkedAt: "2026-12-08T03:40:00.000Z",
+    },
+  },
+  {
+    path: "/v1/wallet-profile",
+    operationId: "wallet_profile",
+    priceAtomic: "10000",
+    priceUsd: "0.01",
+    description:
+      "Profile a Base address in one call: ETH and USDC balances, transaction count, contract-or-EOA " +
+      "flag, and the most recent USDC transfers (direction, counterparty, amount, timestamp, explorer " +
+      "link) from Blockscout with an on-chain log-scan fallback. Use it to sanity-check a counterparty " +
+      "before paying or shipping. Costs $0.01 USDC per call; invalid input is not charged.",
+    params: [
+      { name: "address", required: true, description: "Base EVM address to profile", example: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" },
+      { name: "limit", required: false, description: "Max recent transfers returned, 1-50 (default 10)", example: "10" },
+    ],
+    handler: walletProfile,
+    outputExample: {
+      address: "0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b", isContract: false,
+      ethBalance: "0.0123", usdcBalance: "1.5", txCount: 42, atBlock: 65596817,
+      recentUsdcTransfers: [{ txHash: "0xabc...", timeIso: "2026-12-08T03:00:00.000Z", direction: "in", counterparty: "0x111...", amountUsdc: "0.01" }],
+      transferSource: "blockscout", checkedAt: "2026-12-08T03:40:00.000Z",
     },
   },
 ];
@@ -1406,7 +1974,8 @@ export const _internals = {
   summarizeText,
   decodeTransferLog,
   rpcCall,
-  handlers: { usdcReceipt, summarize, usdcFlow },
+  handlers: { usdcReceipt, summarize, usdcFlow, paymentVerify, tokenSafety, walletProfile },
+  formatUnits,
   b64encode,
   b64decode,
 };

@@ -22,11 +22,11 @@ test("health returns 200 ok", async () => {
   assert.equal(body.ok, true);
 });
 
-test("root lists the three paid endpoints", async () => {
+test("root lists the six paid endpoints", async () => {
   const res = await call("/");
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.equal(body.endpoints.length, 3);
+  assert.equal(body.endpoints.length, 6);
   assert.equal(body.payment.payTo, ENV.PAY_TO);
 });
 
@@ -41,11 +41,11 @@ test("openapi prices match route config", async () => {
   }
 });
 
-test("well-known lists three resources", async () => {
+test("well-known lists six resources", async () => {
   const res = await call("/.well-known/x402");
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.equal(body.resources.length, 3);
+  assert.equal(body.resources.length, 6);
   assert.ok(body.resources.every((u) => u.startsWith("http://localhost:4021/v1/")));
 });
 
@@ -61,6 +61,9 @@ const EXPECTED = [
   ["/v1/usdc-receipt?tx=0x" + "0".repeat(64), "10000", ["tx"]],
   ["/v1/summarize?url=https://example.com", "10000", ["url"]],
   ["/v1/usdc-flow?address=" + ENV.PAY_TO, "10000", ["address"]],
+  ["/v1/payment-verify?tx=0x" + "0".repeat(64), "10000", ["tx"]],
+  ["/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "10000", ["address"]],
+  ["/v1/wallet-profile?address=" + ENV.PAY_TO, "10000", ["address"]],
 ];
 
 for (const [path, amount, required] of EXPECTED) {
@@ -222,6 +225,85 @@ test("summarize handler on example.com", async (t) => {
   assert.ok(r.body.wordCount > 0);
   assert.ok(r.body.summary.length > 0);
   assert.match(r.body.contentHash, /^[0-9a-f]{64}$/);
+});
+
+test("new handlers reject invalid input with 400", async () => {
+  const pv = await _internals.handlers.paymentVerify(new URLSearchParams({ tx: "0x123" }), cfg);
+  assert.equal(pv.status, 400);
+  assert.equal(pv.body.charged, false);
+  const ts = await _internals.handlers.tokenSafety(new URLSearchParams({ address: "not-an-address" }), cfg);
+  assert.equal(ts.status, 400);
+  const wp = await _internals.handlers.walletProfile(new URLSearchParams({ address: "0xzz" }), cfg);
+  assert.equal(wp.status, 400);
+});
+
+test("payment-verify handler reports unknown hash as not_found", async (t) => {
+  const r = await _internals.handlers.paymentVerify(
+    new URLSearchParams({ tx: "0x" + "f".repeat(64), to: ENV.PAY_TO, amount: "0.01" }),
+    cfg
+  );
+  if (r.status === 502) {
+    t.skip("Base RPC unreachable");
+    return;
+  }
+  assert.equal(r.status, 200);
+  assert.equal(r.body.verdict, "not_found");
+  assert.equal(r.body.readyToRelease, false);
+});
+
+test("payment-verify handler on a live Base transaction", async (t) => {
+  let txHash;
+  try {
+    const { result } = await _internals.rpcCall(cfg, "eth_getBlockByNumber", ["latest", true]);
+    txHash = result.transactions[0].hash;
+  } catch {
+    t.skip("Base RPC unreachable");
+    return;
+  }
+  const r = await _internals.handlers.paymentVerify(new URLSearchParams({ tx: txHash }), cfg);
+  assert.equal(r.status, 200);
+  assert.ok(["paid", "overpaid", "underpaid", "wrong_recipient", "no_usdc_transfer", "reverted", "pending", "not_found"].includes(r.body.verdict));
+  if (r.body.verdict !== "pending" && r.body.verdict !== "not_found") assert.ok(r.body.confirmations >= 1);
+});
+
+test("token-safety handler on Base USDC", async (t) => {
+  const r = await _internals.handlers.tokenSafety(
+    new URLSearchParams({ address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" }),
+    cfg
+  );
+  if (r.status === 502) {
+    t.skip("all token-safety upstreams unreachable: " + JSON.stringify(r.body.sources || {}));
+    return;
+  }
+  assert.equal(r.status, 200);
+  assert.ok(r.body.riskScore >= 0 && r.body.riskScore <= 100);
+  assert.ok(["low", "medium", "high", "critical"].includes(r.body.riskLevel));
+  assert.ok(Array.isArray(r.body.flags));
+  if (r.body.security) assert.equal(r.body.security.isHoneypot, false);
+  if (r.body.market) assert.ok(r.body.market.totalLiquidityUsd > 0);
+});
+
+test("wallet-profile handler on payTo", async (t) => {
+  const r = await _internals.handlers.walletProfile(
+    new URLSearchParams({ address: ENV.PAY_TO, limit: "5" }),
+    cfg
+  );
+  if (r.status === 502) {
+    t.skip("Base RPC unreachable");
+    return;
+  }
+  assert.equal(r.status, 200);
+  assert.equal(r.body.address, ENV.PAY_TO.toLowerCase());
+  assert.ok(/^\d+(\.\d+)?$/.test(r.body.ethBalance));
+  assert.ok(/^\d+(\.\d+)?$/.test(r.body.usdcBalance));
+  assert.ok(Number.isInteger(r.body.txCount));
+  if (r.body.recentUsdcTransfers !== null) assert.ok(Array.isArray(r.body.recentUsdcTransfers));
+});
+
+test("formatUnits is exact", () => {
+  assert.equal(_internals.formatUnits(1230000000000000000n, 18), "1.23");
+  assert.equal(_internals.formatUnits(0n, 18), "0");
+  assert.equal(_internals.formatUnits(1000000000000000000n, 18), "1");
 });
 
 test("usdc-flow handler days=1 full coverage", async (t) => {

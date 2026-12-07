@@ -14,6 +14,9 @@ HTTP 402 + 机器可读价格，签名后重试即得结果。**本服务不持�
 | `GET /v1/usdc-receipt` | $0.01 | `tx` 必填；`to`、`amount`、`minConfirmations` 可选 | 交易状态、确认数、全部 USDC Transfer、期望匹配判定（verdict） |
 | `GET /v1/summarize` | $0.01 | `url` 必填 | 网页抽取式摘要：标题、要点句、关键词、词数、阅读时长、内容哈希（不调 LLM） |
 | `GET /v1/usdc-flow` | $0.01 | `address` 必填；`days` 1–30 默认 30；`limit` 1–200 默认 100 | 地址近 N 天 USDC 流入/流出汇总、净流向、Top 对手方、最近转账清单 |
+| `GET /v1/payment-verify` | $0.01 | `tx` 必填；`to`、`amount`、`minConfirmations`（默认 1）可选 | 决策型付款判定：verdict（paid/overpaid/underpaid/wrong_recipient/pending/reverted/not_found）、付款方、实收金额、与期望差额、readyToRelease |
+| `GET /v1/token-safety` | $0.01 | `address` 必填（Base 代币合约） | 代币安全核查：DexScreener 流动性、GoPlus 蜜罐/税率/持仓集中度、Blockscout 源码验证，规则化风险分 0–100 + 显式 flags；上游缺字段为 null |
+| `GET /v1/wallet-profile` | $0.01 | `address` 必填；`limit` 1–50 默认 10 | 钱包画像：ETH/USDC 余额、交易数、合约/EOA 标记、近期 USDC 转账（Blockscout 优先、RPC 日志扫描兜底） |
 
 免费端点：`GET /`（服务信息）、`GET /health`、`GET /openapi.json`（含 x-payment-info）、
 `GET /.well-known/x402`、`GET /llms.txt`。

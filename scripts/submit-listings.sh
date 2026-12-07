@@ -14,7 +14,7 @@ EMAIL="fook@seek.li"
 
 echo "== preflight: health + 402 probes =="
 curl -s -o /dev/null -w "health HTTP %{http_code}\n" "$BASE/health"
-for p in "/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/summarize?url=https://example.com" "/v1/usdc-flow?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b"; do
+for p in "/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/summarize?url=https://example.com" "/v1/usdc-flow?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" "/v1/payment-verify?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" "/v1/wallet-profile?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b"; do
   curl -s -o /dev/null -w "402 probe $p -> HTTP %{http_code}\n" "$BASE$p"
 done
 
@@ -25,7 +25,7 @@ curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: applicatio
   \"protocol\": \"x402\",
   \"http_method\": \"GET\",
   \"description\": \"Verify a Base USDC transfer by tx hash: status, confirmations, transfers, match verdict vs expected recipient/amount.\",
-  \"price_usd\": 0.002
+  \"price_usd\": 0.01
 }"; echo
 curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: application/json' -d "{
   \"url\": \"$BASE/v1/summarize\",
@@ -33,7 +33,7 @@ curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: applicatio
   \"protocol\": \"x402\",
   \"http_method\": \"GET\",
   \"description\": \"Structured extractive summary of a public web page: title, key sentences, keywords, word count, content hash.\",
-  \"price_usd\": 0.003
+  \"price_usd\": 0.01
 }"; echo
 curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: application/json' -d "{
   \"url\": \"$BASE/v1/usdc-flow\",
@@ -41,7 +41,31 @@ curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: applicatio
   \"protocol\": \"x402\",
   \"http_method\": \"GET\",
   \"description\": \"USDC inflows/outflows for a Base address over 1-30 days: totals, net flow, top counterparties, recent transfers.\",
-  \"price_usd\": 0.003
+  \"price_usd\": 0.01
+}"; echo
+curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: application/json' -d "{
+  \"url\": \"$BASE/v1/payment-verify\",
+  \"name\": \"Base USDC Payment Verdict\",
+  \"protocol\": \"x402\",
+  \"http_method\": \"GET\",
+  \"description\": \"Decision-oriented payment check: verdict paid/underpaid/wrong_recipient/pending, payer, amount received, delta vs expected, readyToRelease flag.\",
+  \"price_usd\": 0.01
+}"; echo
+curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: application/json' -d "{
+  \"url\": \"$BASE/v1/token-safety\",
+  \"name\": \"Base Token Safety Check\",
+  \"protocol\": \"x402\",
+  \"http_method\": \"GET\",
+  \"description\": \"Token safety check: DEX liquidity, honeypot/tax/holder-concentration signals, source verification, rule-based risk score 0-100 with explicit flags.\",
+  \"price_usd\": 0.01
+}"; echo
+curl -s -X POST https://402index.io/api/v1/register -H 'Content-Type: application/json' -d "{
+  \"url\": \"$BASE/v1/wallet-profile\",
+  \"name\": \"Base Wallet Profile\",
+  \"protocol\": \"x402\",
+  \"http_method\": \"GET\",
+  \"description\": \"Wallet profile in one call: ETH/USDC balances, tx count, contract flag, recent USDC transfers with explorer links.\",
+  \"price_usd\": 0.01
 }"; echo
 
 echo "== Agent402 (POST /api/index/register with origin) =="
@@ -49,7 +73,7 @@ curl -s -X POST https://agent402.tools/api/index/register -H 'Content-Type: appl
 echo "verify: curl \"https://agent402.tools/api/index?seller=$(echo "$BASE" | sed 's|https\?://||')\""
 
 echo "== PayAPI Market (POST /api/agent/submit-listing, one per endpoint) =="
-for p in "/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/summarize?url=https://example.com" "/v1/usdc-flow?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b"; do
+for p in "/v1/usdc-receipt?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/summarize?url=https://example.com" "/v1/usdc-flow?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b" "/v1/payment-verify?tx=0x0000000000000000000000000000000000000000000000000000000000000000" "/v1/token-safety?address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" "/v1/wallet-profile?address=0xfb6375c9b6fc6f94d9b33607dd91d1e594c0243b"; do
   curl -s -X POST https://payapi.market/api/agent/submit-listing -H 'Content-Type: application/json' -d "{
     \"url\": \"$BASE$p\",
     \"email\": \"$EMAIL\"
