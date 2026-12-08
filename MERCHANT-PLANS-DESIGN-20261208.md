@@ -1,6 +1,6 @@
 # x402-seller 接入 Nevermined Merchant Plans（积分包）售卖方案 · 定稿
 
-> 版本：v1.0 定稿（2026-12-08）｜作者：deepseek-v4.1-flash-1017｜审计：glm-5.2｜状态：**只设计、不注册、不花钱、不绑卡**
+> 版本：v1.0 定稿（2026-12-08）｜作者：deepseek-v4.1-flash-1017｜审计：glm-5.2#max 全量审计 PASS（2026-12-09，0 blocking/0 major/0 minor，见附录 B.4）｜状态：**只设计、不注册、不花钱、不绑卡**
 > 唯一事实来源：`FACTS.md`、`routes-extract.txt`、`core.mjs`、`README.md`。凡平台能力/价格未在 FACTS.md 核实者，一律标「未核实」并给验证动作，不写成事实。
 
 **出处标记约定**（全文用方括号标注）：
@@ -636,7 +636,8 @@ Nevermined 官网「Who pays what」三线 `[B1]`：
 | 2 | 首审 | glm-5.2 / default | AUDIT-1.md：PASS-WITH-FIXES，0 blocking / 0 major / 4 minor | 已完成；default 产出，不算数，仅作修复输入 |
 | 3 | 修复定稿 | deepseek-v4.1-flash-1017 / default | DESIGN-FINAL.md（即本文正文） | 已完成；default 产出，待 max 复核 |
 | 4 | 复审（原计划） | glm-5.2 / default | 无（运行中被编排方按纠正指令终止，PID 3645，产出丢弃） | 已中断重启 |
-| 5 | max 全量审计 | glm-5.2#max | 无（运行中容器免费模型额度 429 耗尽中断：「当日免费模型 Token 额度已用完，每日零点刷新」） | **未完成，待额度重置后重跑** |
+| 5 | max 全量审计（首跑） | glm-5.2#max | 无（运行中容器免费模型额度 429 耗尽中断：「当日免费模型 Token 额度已用完，每日零点刷新」） | 中断，已由 #6 补跑完成 |
+| 6 | max 全量审计（补跑） | glm-5.2#max | AUDIT-MAX.md（2026-12-09 00:48 HKT，容器会话 ses_da979d856ffeMeEAKI0C4xDVKp）：**PASS，0 blocking / 0 major / 0 minor** | **已完成，max 通过** |
 
 ### B.2 首审结论（default，仅过程记录）
 
@@ -656,7 +657,9 @@ glm-5.2 首审八维度全过（定价自洽、手续费测算、结算可行性
 
 ### B.4 max 复核状态与下一步
 
-**max 复核未完成**：glm-5.2#max 全量审计已启动并运行约 13 分钟，后因容器免费模型当日 Token 额度耗尽（网关 429，code 42901）中断，未产出审计报告。按 429 硬停规则未重试。**本文正文在 max 复核通过前不算最终定稿生效**；额度于每日零点刷新后，须重跑 max 审计（提示词已备：容器 `/root/nvm-design/PROMPT-AUDIT-MAX.md`，命令 `opencode run --model local/glm-5.2#max --format json --auto --title nvm-audit-max "$(cat PROMPT-AUDIT-MAX.md)"`，工作目录 `/root/nvm-design/`，材料 FACTS.md/DESIGN-FINAL.md 均在位；本地副本 `NEVERMINED-FACTS-20261208.md` 与本文同目录）。max 审计若提出问题，修复亦须 deepseek#max 执行、再经 glm#max 复审。
+**max 复核已通过（2026-12-09 00:48 HKT 补跑完成）**：容器免费模型额度零点刷新后，按原提示词（容器 `/root/nvm-design/PROMPT-AUDIT-MAX.md`，`opencode run --model local/glm-5.2#max --format json --auto --title nvm-audit-max`）重跑 glm-5.2#max 全量审计（会话 ses_da979d856ffeMeEAKI0C4xDVKp，9 步），产出 AUDIT-MAX.md：**结论 PASS，0 blocking / 0 major / 0 minor**。八维度（定价自洽、手续费测算、结算可行性、技术接入、并行防套利、红线合规、完整性、修复落实与回归）全部独立复算通过；6 处修复逐条核落实；max 独立复算确认首审 Minor-2 的「50÷0.008616=5,805.4」为算术误（正确 5,803.2），定稿保留 ≈5,803 正确。因 max 审计零问题，无需 deepseek#max 修复与复审。**本文正文自此按 max 口径算最终定稿生效**（D1–D10 未核实项的 Phase 0 验证与 Starter $50 决策闸门仍按正文执行，不因审计通过而跳过）。审计报告本地存档：`~/workspace/goals/ai-agent-hashn/hidden_files/container-max-audit-1209/AUDIT-MAX-20261209.md`。
+
+（历史记录）max 首跑曾于 2026-12-08 运行约 13 分钟后因容器免费模型当日 Token 额度耗尽（网关 429，code 42901）中断、未产出报告，按 429 硬停规则未重试，待零点刷新后由本节补跑完成。
 
 ### B.5 核实出处速览（正文 [B1]–[B6] 展开）
 
