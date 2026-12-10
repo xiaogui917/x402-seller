@@ -2104,6 +2104,29 @@ async function l402UsedUnmark(cfg, paymentHashHex) {
   l402UsedMemory.delete(paymentHashHex);
 }
 
+// Sales attribution is best-effort bookkeeping. A KV outage or malformed
+// existing counter must never change the result delivered to a paid buyer.
+async function recordSale(cfg, route, { rail, payer = null, txHash = null }) {
+  if (!cfg.l402Kv) return;
+  try {
+    const count = async (key) => {
+      const raw = await cfg.l402Kv.get(key);
+      const current = Number(raw);
+      const next = Number.isSafeInteger(current) && current >= 0 ? current + 1 : 1;
+      await cfg.l402Kv.put(key, String(next));
+    };
+    const endpointKey = `sales:${route.path}`;
+    await count(`${endpointKey}:count`);
+    await cfg.l402Kv.put(
+      `${endpointKey}:last`,
+      JSON.stringify({ ts: new Date().toISOString(), rail, payer: payer || null, txHash: txHash || null })
+    );
+    await count("sales:total:count");
+  } catch {
+    // Logging must not break a successful paid response.
+  }
+}
+
 // --- Challenge construction ---
 
 async function buildL402Terms(cfg, route, baseUrl) {
@@ -2306,6 +2329,7 @@ async function handleL402Paid(request, cfg, route, url, authHeader) {
       lightningAddress: cfg.l402.lightningAddress,
     },
   };
+  await recordSale(cfg, route, { rail: "l402" });
   return jsonResponse(body, 200);
 }
 
@@ -2431,6 +2455,11 @@ async function handlePaid(request, cfg, route, url) {
       explorer: settled.transaction ? `${cfg.explorer}/tx/${settled.transaction}` : null,
     },
   };
+  await recordSale(cfg, route, {
+    rail: "x402",
+    payer: settled.payer || verified.payer || null,
+    txHash: settled.transaction || settled.txHash || null,
+  });
   return jsonResponse(body, 200, {
     "PAYMENT-RESPONSE": paymentHeader,
     "X-PAYMENT-RESPONSE": paymentHeader,

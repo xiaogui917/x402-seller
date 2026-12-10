@@ -376,6 +376,36 @@ before(async () => {
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
     const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && url.pathname === "/verify") {
+      return send(200, {
+        isValid: true,
+        payer: "0x1111111111111111111111111111111111111111",
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/settle") {
+      return send(200, {
+        success: true,
+        transaction: "0x" + "a".repeat(64),
+        network: "eip155:8453",
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/rpc") {
+      const result = {
+        eth_getTransactionReceipt: {
+          status: "0x1",
+          blockNumber: "0x10",
+          gasUsed: "0x0",
+          logs: [],
+        },
+        eth_getTransactionByHash: {
+          from: "0x1111111111111111111111111111111111111111",
+          to: ENV.PAY_TO,
+        },
+        eth_blockNumber: "0x10",
+        eth_getBlockByNumber: { timestamp: "0x67700000" },
+      }[body.method];
+      return send(200, { jsonrpc: "2.0", id: body.id, result: result ?? null });
+    }
     if (req.method === "POST" && url.pathname === "/login") {
       stubLogins++;
       if (body.username === "pencil" && body.password === "stub-password") return send(200, { token: "stub-jwt" });
@@ -432,6 +462,105 @@ const envL402 = () => ({
 });
 const callL402 = (path, headers = {}, env = envL402()) =>
   handleRequest(new Request("http://localhost:4021" + path, { headers }), env);
+
+class MemoryKV {
+  constructor() {
+    this.values = new Map();
+  }
+
+  async get(key) {
+    return this.values.get(key) ?? null;
+  }
+
+  async put(key, value) {
+    this.values.set(key, String(value));
+  }
+
+  async delete(key) {
+    this.values.delete(key);
+  }
+}
+
+class FailingKV {
+  async get() {
+    throw new Error("KV unavailable");
+  }
+
+  async put() {
+    throw new Error("KV unavailable");
+  }
+}
+
+function x402Header(env, route, nonceHex) {
+  const localCfg = _internals.resolveConfig(env);
+  const requirements = _internals.buildRequirementsV2(localCfg, route);
+  return _internals.b64encode(JSON.stringify({
+    x402Version: 2,
+    resource: { url: "http://localhost:4021" + route.path },
+    accepted: requirements,
+    payload: {
+      signature: "0x" + "0".repeat(130),
+      authorization: {
+        from: "0x1111111111111111111111111111111111111111",
+        to: localCfg.payTo,
+        value: route.priceAtomic,
+        validAfter: "0",
+        validBefore: String(Math.floor(Date.now() / 1000) + 300),
+        nonce: nonceHex,
+      },
+    },
+  }));
+}
+
+test("paid x402 request records attribution and unpaid request does not", async () => {
+  const kv = new MemoryKV();
+  const env = { ...ENV, FACILITATOR_URL: stubBase, BASE_RPC_URLS: stubBase + "/rpc", L402_KV: kv };
+  const route = _internals.ROUTES.find((r) => r.path === "/v1/payment-verify");
+  const path = route.path + "?tx=0x" + "1".repeat(64);
+
+  const unpaid = await handleRequest(new Request("http://localhost:4021" + path), env);
+  assert.equal(unpaid.status, 402);
+  assert.deepEqual([...kv.values.keys()], []);
+
+  const invalidPath = route.path + "?tx=invalid";
+  const invalid = await handleRequest(new Request("http://localhost:4021" + invalidPath, {
+    headers: { "PAYMENT-SIGNATURE": x402Header(env, route, "0x" + "4".repeat(64)) },
+  }), env);
+  assert.equal(invalid.status, 400);
+  assert.deepEqual([...kv.values.keys()], []);
+
+  const paid = await handleRequest(new Request("http://localhost:4021" + path, {
+    headers: { "PAYMENT-SIGNATURE": x402Header(env, route, "0x" + "1".repeat(64)) },
+  }), env);
+  assert.equal(paid.status, 200);
+  const body = await paid.json();
+  assert.equal(body.payment.transaction, "0x" + "a".repeat(64));
+
+  assert.deepEqual([...kv.values.keys()].sort(), [
+    "sales:/v1/payment-verify:count",
+    "sales:/v1/payment-verify:last",
+    "sales:total:count",
+  ].sort());
+  assert.equal(kv.values.get("sales:/v1/payment-verify:count"), "1");
+  assert.equal(kv.values.get("sales:total:count"), "1");
+  const last = JSON.parse(kv.values.get("sales:/v1/payment-verify:last"));
+  assert.equal(last.rail, "x402");
+  assert.equal(last.payer, "0x1111111111111111111111111111111111111111");
+  assert.equal(last.txHash, "0x" + "a".repeat(64));
+  assert.ok(!Number.isNaN(Date.parse(last.ts)));
+});
+
+test("KV failure does not break a paid x402 response", async () => {
+  const env = { ...ENV, FACILITATOR_URL: stubBase, BASE_RPC_URLS: stubBase + "/rpc", L402_KV: new FailingKV() };
+  const route = _internals.ROUTES.find((r) => r.path === "/v1/payment-verify");
+  const path = route.path + "?tx=0x" + "2".repeat(64);
+  const res = await handleRequest(new Request("http://localhost:4021" + path, {
+    headers: { "PAYMENT-SIGNATURE": x402Header(env, route, "0x" + "2".repeat(64)) },
+  }), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.payment.transaction, "0x" + "a".repeat(64));
+});
 
 function parseWwwAuthenticate(header) {
   const m = String(header || "").match(/^L402 macaroon="([^"]+)", invoice="([^"]+)"$/);
@@ -539,6 +668,28 @@ test("L402 full flow: paid credential delivers once, replay is refused", async (
   assert.equal(replay.status, 409);
   const replayBody = await replay.json();
   assert.equal(replayBody.error, "l402_credential_already_used");
+});
+
+test("paid L402 request records endpoint and total sales", async (t) => {
+  const kv = new MemoryKV();
+  const env = { ...envL402(), BASE_RPC_URLS: stubBase + "/rpc", L402_KV: kv };
+  const path = "/v1/payment-verify?tx=0x" + "3".repeat(64);
+  const { macaroon, inv } = await l402Challenge(path, env);
+  inv.received = inv.amount;
+
+  const res = await callL402(path, { authorization: `L402 ${macaroon}:${inv.preimageHex}` }, env);
+  if (res.status === 502) {
+    t.skip("handler upstream failed in this network");
+    return;
+  }
+  assert.equal(res.status, 200);
+  assert.equal(kv.values.get("sales:/v1/payment-verify:count"), "1");
+  assert.equal(kv.values.get("sales:total:count"), "1");
+  const last = JSON.parse(kv.values.get("sales:/v1/payment-verify:last"));
+  assert.equal(last.rail, "l402");
+  assert.equal(last.payer, null);
+  assert.equal(last.txHash, null);
+  assert.ok(!Number.isNaN(Date.parse(last.ts)));
 });
 
 test("L402 handler failure leaves credential reusable until expiry", async (t) => {
